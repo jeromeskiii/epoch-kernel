@@ -2,6 +2,9 @@
 // an isolated sandbox worktree + Seatbelt confinement + process-group timeout.
 
 import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import {
   asEpochId,
   asSessionId,
@@ -12,6 +15,23 @@ import {
   type SandboxProvider,
 } from '../types.ts'
 import { SessionLedger } from '../ledger/session-log.ts'
+
+/**
+ * Stages an isolated per-mission CODEX_HOME inside the sandbox's private temp directory
+ * (copying only auth/config) so Codex never mutates the host ~/.codex under Seatbelt.
+ */
+function prepareIsolatedCodexHome(privateTmpDir: string): string {
+  const isolated = join(privateTmpDir, 'codex-home')
+  mkdirSync(isolated, { recursive: true })
+  const srcHome = process.env['CODEX_HOME'] || join(homedir(), '.codex')
+  for (const name of ['auth.json', 'config.toml']) {
+    const src = join(srcHome, name)
+    if (existsSync(src)) {
+      writeFileSync(join(isolated, name), readFileSync(src, 'utf8'), { encoding: 'utf8', mode: 0o600 })
+    }
+  }
+  return isolated
+}
 
 export class CodexCliAgentAdapter implements AgentAdapter {
   readonly id = 'adapter-codex-cli'
@@ -48,11 +68,14 @@ export class CodexCliAgentAdapter implements AgentAdapter {
       source: { kind: 'user' },
     })
 
+    const isolatedCodexHome = prepareIsolatedCodexHome(input.sandbox.privateTmpDir)
     const argv = [
       this.command,
       'exec',
       '--json',
       '--ephemeral',
+      // Outer macOS Seatbelt enforces OS write confinement; disable nested sandbox-exec inside Codex.
+      ...(input.sandbox.mode === 'seatbelt' ? ['--dangerously-bypass-approvals-and-sandbox'] : []),
       '-C',
       input.sandbox.worktreePath,
       input.prompt,
@@ -60,6 +83,7 @@ export class CodexCliAgentAdapter implements AgentAdapter {
 
     const res = await this.sandboxProvider.exec(input.sandbox, argv, {
       cwd: input.sandbox.worktreePath,
+      env: { CODEX_HOME: isolatedCodexHome },
       timeoutMs: input.timeoutMs,
       allowNetwork: true, // Required for live vendor LLM API calls
       extraReadPaths: input.extraReadPaths,

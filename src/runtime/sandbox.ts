@@ -195,15 +195,17 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
     const absGitAdmin = gitAdminDir.startsWith('/') ? gitAdminDir : join(realWorktree, gitAdminDir)
     const privateTmpDir = join(ws.sandboxDir, `tmp-${spec.missionId}`)
     mkdirSync(privateTmpDir, { recursive: true })
+    const realPrivateTmp = realpathSync(privateTmpDir)
     this.metaByHandle.set(spec.missionId, {
       gitAdminDir: absGitAdmin,
-      privateTmpDir: realpathSync(privateTmpDir),
+      privateTmpDir: realPrivateTmp,
     })
 
     return {
       id: spec.missionId,
       mode: spec.mode,
       worktreePath: realWorktree,
+      privateTmpDir: realPrivateTmp,
       branchName,
       baselineCommit,
     }

@@ -247,6 +247,7 @@ export interface SandboxHandle {
   readonly id: string
   readonly mode: 'seatbelt' | 'worktree-only' | 'microvm'
   readonly worktreePath: string
+  readonly privateTmpDir: string
   readonly branchName: string
   readonly baselineCommit: string
 }
