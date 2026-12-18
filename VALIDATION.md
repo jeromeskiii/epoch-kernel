@@ -48,14 +48,79 @@ node lib/cli/main.js cache status && node lib/cli/main.js cache rebuild
 # Focused suites
 node --test test/v03-installer.test.ts test/v04-firewall-sandbox.test.ts test/ci-static.test.ts test/contracts/seams.test.ts
 
-# Live operator-path check (isolated temp dir, 60s timeout, strict NDJSON parse)
+# Live operator-path check: two isolated runs, fresh nonces, 60s timeout.
+# Run from the repository root; write only temporary evidence outside the repo.
+set -e
 VDIR=$(mktemp -d /tmp/epoch-verify-XXXXXX)
-NONCE="VERIFY-$(openssl rand -hex 8)"
-/usr/bin/timeout 60 node lib/cli/main.js --profile headless --json \
-  --ledger "$VDIR/ledger.v1.jsonl" "Return exactly this token and nothing else: $NONCE" \
-  > "$VDIR/stdout.ndjson" 2> "$VDIR/stderr.log"
-# Parse only the single type:"final" record; final.text.trim() must equal $NONCE and
-# final.sessionId must match the ledger's session/open.sessionId.
+for run in A B; do
+  R="$VDIR/run$run"; mkdir -p "$R"
+  NONCE="VERIFY-$(openssl rand -hex 8)"
+  printf '%s' "$NONCE" > "$R/expected_nonce.txt"
+  /usr/bin/timeout 60 node lib/cli/main.js --profile headless --json \
+    --ledger "$R/ledger.v1.jsonl" "Return exactly this token and nothing else: $NONCE" \
+    > "$R/stdout.ndjson" 2> "$R/stderr.log"
+done
+
+# Strict parser lives in the temp dir, not the repository.
+cat > "$VDIR/parse-run.mjs" <<'JS'
+import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+const [dir, nonce, flag, forbidden, otherFlag, otherDir] = process.argv.slice(2)
+if (!dir || !nonce || flag !== '--forbid' || !forbidden ||
+    otherFlag !== '--other-dir' || !otherDir || nonce === forbidden) process.exit(2)
+const lines = (file) => {
+  const raw = readFileSync(join(dir, file), 'utf8')
+  if (!raw.endsWith('\n')) throw Error(`${file}: missing final newline`)
+  const rows = raw.slice(0, -1).split('\n')
+  if (!rows.length || rows.some(row => !row || Buffer.byteLength(row) > 32768))
+    throw Error(`${file}: empty or oversized NDJSON line`)
+  return rows
+}
+const stdout = lines('stdout.ndjson'), ledger = lines('ledger.v1.jsonl')
+const out = stdout.map(JSON.parse), events = ledger.map(JSON.parse)
+const finals = out.filter(r => r && r.type === 'final')
+const opens = events.filter(e => e.type === 'session/open')
+const assistants = events.filter(e => e.type === 'assistant/message')
+const assert = (ok, message) => { if (!ok) throw Error(message) }
+assert(out.every(r => r && typeof r === 'object' && typeof r.type === 'string'), 'bad stdout record')
+assert(finals.length === 1 && opens.length === 1 && assistants.length === 1, 'record cardinality')
+const final = finals[0], sessionId = opens[0].payload?.sessionId
+assert(final.text?.trim() === nonce && final.isSimulated === false &&
+  final.reason?.kind === 'completed' && final.exitCode === 0, 'wrong final')
+assert(/^session-[0-9a-f-]{36}$/.test(sessionId) && final.sessionId === sessionId &&
+  opens[0].payload?.isSimulated === false && opens[0].payload?.profile === 'headless', 'session provenance')
+const text = assistants[0].payload?.content?.map(c => c.text ?? '').join('')
+assert(text?.trim() === nonce, 'assistant message does not match nonce')
+assert(events.every(e => e.epochId === `epoch-${sessionId}`), 'mixed epochs')
+assert(events.some(e => e.type === 'epoch/verified') &&
+  events.some(e => e.type === 'epoch/attested') &&
+  events.some(e => e.type === 'epoch/sealed'), 'missing epoch evidence')
+const canonical = v => v === null || typeof v !== 'object' ? JSON.stringify(v) :
+  Array.isArray(v) ? `[${v.map(x => canonical(x === undefined ? null : x)).join(',')}]` :
+  `{${Object.keys(v).filter(k => v[k] !== undefined).sort()
+    .map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`
+let prev = 'GENESIS'
+for (const [i, e] of events.entries()) {
+  assert(e.seq === i + 1 && e.prevHash === prev, 'broken ledger sequence')
+  const hash = createHash('sha256').update(canonical(
+    [e.seq, e.epochId, e.ts, e.prevHash, e.type, e.payload])).digest('hex')
+  assert(e.eventHash === hash, 'broken ledger hash')
+  prev = hash
+}
+assert(!`${stdout.join('\n')}\n${ledger.join('\n')}`.includes(forbidden), 'cross-run nonce leak')
+const other = readFileSync(join(otherDir, 'ledger.v1.jsonl'), 'utf8')
+  .trim().split('\n').map(JSON.parse).filter(e => e.type === 'session/open')
+assert(other.length === 1 && other[0].payload?.sessionId !== sessionId, 'shared session')
+assert(readFileSync(join(dir, 'stderr.log'), 'utf8') === '', 'stderr not empty')
+console.log(`${dir}: PASS (${events.length} hash-chained events, distinct session)`)
+JS
+
+# Both runs must have completed before checking symmetric isolation.
+node "$VDIR/parse-run.mjs" "$VDIR/runA" "$(< "$VDIR/runA/expected_nonce.txt")" \
+  --forbid "$(< "$VDIR/runB/expected_nonce.txt")" --other-dir "$VDIR/runB"
+node "$VDIR/parse-run.mjs" "$VDIR/runB" "$(< "$VDIR/runB/expected_nonce.txt")" \
+  --forbid "$(< "$VDIR/runA/expected_nonce.txt")" --other-dir "$VDIR/runA"
 ```
 
 The live command requires macOS Seatbelt, an available configured Codex CLI, Git, Node 24+, and a timeout utility at the shown path. It can create ignored mission state in the repository; the explicit ledger and captured output go to the temporary directory. Inspect logs before sharing them; do not assume they contain no sensitive data.
@@ -63,13 +128,14 @@ The live command requires macOS Seatbelt, an available configured Codex CLI, Git
 
 ## 4. Validation results
 
-On December 18, 2026, against `91cfe9a` with these documentation edits:
+On December 18, 2026, against `a08939f`:
 
-- `npm run typecheck`: passed.
-- `npm test`: passed, 36/36 tests; this command rebuilt and checked artifacts before running the suites.
-- `node lib/cli/main.js doctor`: passed all seven checks, including Seatbelt and Codex CLI availability.
-- `node lib/cli/main.js verify --full`: passed.
-- Previously recorded post-v0.4 live headless nonce run: exit 0, one final record, `isSimulated: false`, `reason.kind: completed`, exact nonce match. This checks the live operator path, **not** interception of individual Codex tool calls. The earlier baseline runs predate v0.4. Temporary evidence under `/tmp` is ephemeral, not a permanent artifact.
+- `npm run build:artifacts` and `npm run build:check`: passed.
+- `npm test`: passed, **36/36 tests**; this command also rebuilt and checked artifacts.
+- Two live headless nonce runs (A/B): both exited 0 within 60s, with exactly one final record each, `isSimulated: false`, `reason.kind: completed`, `exitCode: 0`, and exact nonce match. Each final session ID matched its ledger `session/open`; the logged `assistant/message` matched the nonce. Both ledgers had 12 events with independently recomputed contiguous hash chains. The session IDs differed and neither nonce appeared in the other run's stdout or ledger. A verifier tested with a wrong nonce, a broken chain, and a duplicate final rejected all three.
+- Earlier validation against ancestor `91cfe9a`: `npm run typecheck`, `node lib/cli/main.js doctor` (seven checks), and `node lib/cli/main.js verify --full` passed. Those checks were not repeated for this `a08939f` run.
+
+The live runs check the operator path, **not** interception of individual Codex tool calls. Temporary evidence under `/tmp` is ephemeral, not a permanent artifact.
 
 ## 5. Remaining risks, deferred work, and assumptions
 
