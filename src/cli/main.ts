@@ -30,6 +30,9 @@ import { createVerificationGatePlugin } from '../runtime/verification-gate.ts'
 import { InMemoryToolRegistry, runAgentTurn } from '../adapters/agent-loop.ts'
 import { LlmReplayAdapter, type ReplayTurnFixture } from '../adapters/llm-replay.ts'
 import { CodexCliAgentAdapter } from '../adapters/codex-cli.ts'
+import { runInstallCli } from './install-commands.ts'
+import { ApprovalStore } from '../authority/approvals.ts'
+import { loadTransactionManifest } from '../install/transaction.ts'
 
 const MAX_STRING_BYTES = 8192
 const MAX_LINE_BYTES = 32768
@@ -84,7 +87,15 @@ function printHelp(): void {
       '  epoch missions',
       '  epoch --verify-ledger <session.v1.jsonl>',
       '  epoch --export-rollout <session.v1.jsonl>',
-      '  epoch --approve <missionId> [--operation-hash <sha256>]',
+      '  epoch plan <install|update> <module> [--source <dir>]',
+      '  epoch install <module> [--source <dir>]',
+      '  epoch update <module> [--source <dir>]',
+      '  epoch uninstall <module>',
+      '  epoch manifest validate <module-dir|module.yaml>',
+      '  epoch registry | status | doctor',
+      '  epoch cache [status|rebuild]',
+      '  epoch verify [--fast|--full|--release]',
+      '  epoch --approve <missionId|txId> [--operation-hash <sha256>]',
       '  epoch --apply <missionId> [--message "<commit message>"]',
       '  epoch --rollback <missionId>',
     ].join('\n') + '\n',
@@ -158,6 +169,10 @@ async function main(): Promise<void> {
       rollback: { type: 'string' },
       message: { type: 'string' },
       timeout: { type: 'string', default: '60000' },
+      source: { type: 'string' },
+      fast: { type: 'boolean', default: false },
+      full: { type: 'boolean', default: false },
+      release: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
   })
@@ -209,6 +224,11 @@ async function main(): Promise<void> {
     return
   }
 
+  // v0.3 installation-core commands (`plan/install/update/uninstall/manifest/registry/status/doctor/cache/verify`)
+  if (await runInstallCli(positionals, values, process.cwd())) {
+    return
+  }
+
   // `epoch missions` / `epoch --missions`
   if (values['missions'] || (positionals.length === 1 && positionals[0] === 'missions')) {
     const repoRoot = resolveRepoRoot(process.cwd())
@@ -243,7 +263,26 @@ async function main(): Promise<void> {
     })
 
     if (typeof values['approve'] === 'string') {
-      const mission = engine.load(asMissionId(values['approve']))
+      const approveId = values['approve']
+      // Module transaction approvals: `epoch --approve tx-<id>` grants the bound operation_hash.
+      if (!existsSync(join(ws.missionsDir, `${approveId}.json`))) {
+        const tx = loadTransactionManifest(repoRoot, approveId)
+        const approvals = new ApprovalStore(ws.approvalsDir)
+        const txRecord = approvals.grant(tx.operationHashInput, { approvedBy: 'operator' })
+        if (typeof values['operation-hash'] === 'string' && values['operation-hash'] !== txRecord.operation_hash) {
+          throw new Error(`operation_hash mismatch: expected ${txRecord.operation_hash}, got ${values['operation-hash']}`)
+        }
+        process.stdout.write(
+          JSON.stringify({
+            txId: tx.txId,
+            approved: true,
+            operation_hash: txRecord.operation_hash,
+            expires_at: txRecord.expires_at,
+          }) + '\n',
+        )
+        return
+      }
+      const mission = engine.load(asMissionId(approveId))
       const inspection = engine.inspectSandboxDiff(mission)
       if (!inspection.requiredApproval) {
         process.stdout.write(JSON.stringify({ missionId: mission.missionId, approved: false, reason: 'Mission diff does not require approval' }) + '\n')

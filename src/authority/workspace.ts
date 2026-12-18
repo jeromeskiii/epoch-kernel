@@ -1,9 +1,9 @@
 // Workspace root resolution (strict git rev-parse) and dual lexical + realpath boundary checks.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
-import { PolicyError } from '../types.ts'
+import { HarnessError, PolicyError } from '../types.ts'
 
 export interface WorkspacePaths {
   readonly repoRoot: string
@@ -33,6 +33,56 @@ export function resolveRepoRoot(cwd: string): string {
     if (err instanceof PolicyError) throw err
     throw new PolicyError('NO_GIT_ROOT', `Refusing to run outside a Git repository (${cwd})`)
   }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM means the process exists under another user; ESRCH means it is gone.
+    return (err as { code?: string })?.code === 'EPERM'
+  }
+}
+
+/**
+ * Repository-wide apply lock shared by missions and install transactions:
+ * atomic O_CREAT|O_EXCL acquisition with stale-PID recovery.
+ */
+export function acquireApplyLock(locksDir: string, ownerId: string): () => void {
+  mkdirSync(locksDir, { recursive: true })
+  const lockPath = join(locksDir, 'apply.lock')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600)
+      writeFileSync(lockPath, JSON.stringify({ ownerId, pid: process.pid, ts: new Date().toISOString() }), {
+        encoding: 'utf8',
+      })
+      closeSync(fd)
+      return () => {
+        try {
+          unlinkSync(lockPath)
+        } catch {
+          // Already removed.
+        }
+      }
+    } catch {
+      if (attempt === 0 && existsSync(lockPath)) {
+        try {
+          const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number }
+          if (typeof raw.pid === 'number' && !isPidAlive(raw.pid)) {
+            unlinkSync(lockPath)
+            continue
+          }
+        } catch {
+          // Corrupt lock file or race; fall through to APPLY_LOCK_HELD.
+        }
+      }
+      throw new HarnessError('APPLY_LOCK_HELD', `Repository apply lock '${lockPath}' is currently held by another owner`)
+    }
+  }
+  throw new HarnessError('APPLY_LOCK_HELD', `Repository apply lock at '${locksDir}' is currently held by another owner`)
 }
 
 export function getWorkspacePaths(repoRoot: string): WorkspacePaths {

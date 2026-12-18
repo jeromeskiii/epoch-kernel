@@ -1,0 +1,32 @@
+# Epoch Kernel seam architecture (v0.3, COMMITTED).
+# Declares the six concrete seams, their contract owners, and shared required contract suites.
+# Registry-driven module loading resolves against this file (never filename heuristics).
+
+version: 1
+modules_dir: src/modules
+
+seams:
+  AgentAdapter:
+    owner: src/adapters/codex-cli.ts
+    contract_tests:
+      - test/contracts/seams.test.ts
+  ToolProvider:
+    owner: src/adapters/agent-loop.ts
+    contract_tests:
+      - test/contracts/seams.test.ts
+  DecisionProvider:
+    owner: src/authority/decision.ts
+    contract_tests:
+      - test/contracts/seams.test.ts
+  Verifier:
+    owner: src/runtime/verifier.ts
+    contract_tests:
+      - test/contracts/seams.test.ts
+  ContextProvider:
+    owner: src/runtime/context-filter.ts
+    contract_tests:
+      - test/contracts/seams.test.ts
+  Witness:
+    owner: src/runtime/verifier.ts
+    contract_tests:
+      - test/contracts/seams.test.ts

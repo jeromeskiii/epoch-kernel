@@ -29,6 +29,7 @@ declare const process: {
   kill(pid: number, signal?: string | number): boolean
   stdout: { write(chunk: string): boolean }
   stderr: { write(chunk: string): boolean }
+  exitCode?: number | string | undefined
 }
 declare const console: {
   log(...args: unknown[]): void
@@ -62,6 +63,7 @@ declare module 'node:fs' {
   export function writeFileSync(p: string, data: string | Uint8Array, opts?: { encoding?: 'utf8'; flag?: string; mode?: number }): void
   export function appendFileSync(p: string, data: string, encoding?: 'utf8'): void
   export function rmSync(p: string, opts?: { recursive?: boolean; force?: boolean }): void
+  export function rmdirSync(p: string): void
   export function realpathSync(p: string): string
   export function lstatSync(p: string): Stats
   export function statSync(p: string): Stats
@@ -125,6 +127,10 @@ declare module 'node:child_process' {
   }
   export function execFileSync(file: string, args: readonly string[], options?: ExecFileSyncOptions): string
   export function spawn(command: string, args: readonly string[], options?: SpawnOptions): ChildProcess
+}
+
+declare module 'node:url' {
+  export function pathToFileURL(p: string): { href: string }
 }
 
 declare module 'node:util' {

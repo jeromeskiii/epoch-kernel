@@ -4,16 +4,13 @@
 import { execFileSync } from 'node:child_process'
 import {
   chmodSync,
-  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -32,7 +29,7 @@ import {
 import { sha256Hex } from '../ledger/canonical.ts'
 import { ApprovalStore, type OperationHashInput } from '../authority/approvals.ts'
 import { HardPolicyEngine, resolveAuthority } from '../authority/policy.ts'
-import { ensureSuitLayout, getWorkspacePaths, type WorkspacePaths } from '../authority/workspace.ts'
+import { acquireApplyLock, ensureSuitLayout, getWorkspacePaths, type WorkspacePaths } from '../authority/workspace.ts'
 
 export type MissionState =
   | 'CREATED'
@@ -156,17 +153,6 @@ export function capturePreflightBaseline(repoRoot: string): PreflightBaseline {
     unstaged,
     untracked,
     timestamp: new Date().toISOString(),
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    // EPERM means the process exists under another user; ESRCH means it is gone.
-    return (err as { code?: string })?.code === 'EPERM'
   }
 }
 
@@ -404,7 +390,7 @@ export class MissionEngine {
     // 4. Acquire repository apply lock and re-check HEAD + touched files for drift
     let releaseLock: () => void
     try {
-      releaseLock = this.acquireApplyLock(record.missionId)
+      releaseLock = acquireApplyLock(this.ws.locksDir, record.missionId)
     } catch (err) {
       if (err instanceof HarnessError && err.code === 'APPLY_LOCK_HELD') {
         record.blockReason = `APPLY_LOCK_HELD: ${err.message}; preserving worktree ${record.sandbox.worktreePath}`
@@ -529,41 +515,6 @@ export class MissionEngine {
     return readdirSync(this.ws.missionsDir)
       .filter((f) => f.endsWith('.json'))
       .map((f) => JSON.parse(readFileSync(join(this.ws.missionsDir, f), 'utf8')) as MissionRecord)
-  }
-
-  private acquireApplyLock(missionId: MissionId): () => void {
-    const lockPath = join(this.ws.locksDir, 'apply.lock')
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        // Atomic O_CREAT | O_EXCL lock acquisition
-        const fd = openSync(lockPath, 'wx', 0o600)
-        writeFileSync(lockPath, JSON.stringify({ missionId, pid: process.pid, ts: new Date().toISOString() }), {
-          encoding: 'utf8',
-        })
-        closeSync(fd)
-        return () => {
-          try {
-            unlinkSync(lockPath)
-          } catch {
-            // Already removed.
-          }
-        }
-      } catch {
-        if (attempt === 0 && existsSync(lockPath)) {
-          try {
-            const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number }
-            if (typeof raw.pid === 'number' && !isPidAlive(raw.pid)) {
-              unlinkSync(lockPath)
-              continue
-            }
-          } catch {
-            // Corrupt lock file or race; fall through to APPLY_LOCK_HELD.
-          }
-        }
-        throw new HarnessError('APPLY_LOCK_HELD', `Repository apply lock '${lockPath}' is currently held by another mission`)
-      }
-    }
-    throw new HarnessError('APPLY_LOCK_HELD', `Repository apply lock '${lockPath}' is currently held by another mission`)
   }
 
   private save(record: MissionRecord): void {

@@ -10,7 +10,7 @@
     "build:artifacts": "rm -rf lib && tsc -p tsconfig.json",
     "build:check": "node lib/cli/main.js --profile headless --dump-config >/dev/null",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:source": "node --test test/*.test.ts",
+    "test:source": "node --test test/*.test.ts test/contracts/*.test.ts",
     "test": "npm run build:artifacts && npm run build:check && npm run test:source",
     "epoch": "node lib/cli/main.js"
   },
