@@ -1,0 +1,49 @@
+# Epoch Kernel Hard Policy (.suit/policy.yaml)
+# Strict authority: DENY rules cannot be overridden by any lower tier or human approval.
+# GATE rules require a single-use, time-bounded operation_hash approval.
+
+version: 1
+
+deny:
+  paths:
+    - ".env"
+    - ".env.*"
+    - "*.pem"
+    - "*.key"
+    - "**/.ssh/**"
+    - ".suit/policy.yaml"
+    - ".suit/logs/**"
+    - ".suit/epochs/**"
+    - ".suit/approvals/**"
+  commands:
+    - "env"
+    - "printenv"
+    - "sudo"
+    - "su"
+  git_subcommands:
+    - "push --force"
+    - "push -f"
+    - "push --force-with-lease"
+    - "reset --hard"
+    - "clean -f"
+    - "clean -fd"
+    - "clean -fx"
+
+gate:
+  operations:
+    - "file_delete"
+    - "dependency_change"
+    - "lockfile_edit"
+    - "git_push"
+    - "db_migration"
+    - "ci_cd_change"
+    - "large_destructive_diff"
+  lockfiles:
+    - "package.json"
+    - "package-lock.json"
+    - "pnpm-lock.yaml"
+    - "yarn.lock"
+    - "Cargo.lock"
+    - "poetry.lock"
+    - "go.sum"
+  max_unapproved_lines: 400

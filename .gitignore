@@ -1,0 +1,18 @@
+# Build output (Artifact Plane — rebuilt via build:artifacts)
+lib/
+*.tsbuildinfo
+
+# Runtime .suit/ state (policy.yaml, architecture.yaml, registry.json stay tracked)
+.suit/HUD.md
+.suit/epochs/
+.suit/missions/
+.suit/approvals/
+.suit/transactions/
+.suit/sandbox/
+.suit/cache/
+.suit/logs/
+.suit/locks/
+
+# OS / deps
+.DS_Store
+node_modules/

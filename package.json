@@ -1,0 +1,20 @@
+{
+  "name": "epoch-kernel",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Proof-carrying, plugin-native agent harness built around mutation epochs",
+  "bin": {
+    "epoch": "./lib/cli/main.js"
+  },
+  "scripts": {
+    "build:artifacts": "rm -rf lib && tsc -p tsconfig.json",
+    "build:check": "node lib/cli/main.js --profile headless --dump-config >/dev/null",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:source": "node --test test/*.test.ts",
+    "test": "npm run build:artifacts && npm run build:check && npm run test:source",
+    "epoch": "node lib/cli/main.js"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}
