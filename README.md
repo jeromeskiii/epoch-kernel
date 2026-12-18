@@ -53,7 +53,7 @@ contract_tests:
 node lib/cli/main.js plan install modules/demo
 
 # Transactional lifecycle: classify -> plan -> policy/decision -> bound approval ->
-# stage in .suit/sandbox/tx-<id> -> targeted contract verification -> atomic commit (module + registry.json)
+# stage in .suit/sandbox/tx-<id> -> targeted contract verification -> apply + Git commit (module + registry.json)
 node lib/cli/main.js install modules/demo
 node lib/cli/main.js update modules/demo
 node lib/cli/main.js uninstall demo
@@ -72,17 +72,19 @@ A gated transaction (e.g. `uninstall`, which deletes files) prints `BLOCKED_AWAI
 
 ## Tool Firewall & Sandbox Lifecycle (v0.4)
 
-Hookable agents (the native `agent-loop` and MCP-style gateways) route every tool call through the synchronous `ToolFirewall`: Tool Request → Hard Policy → Decision → Bound Approval → Execute → Ledger Audit. `DENY` calls are final and never approvable; `GATE` calls require a content-bound, single-use approval.
+The replay CLI mounts the synchronous `ToolFirewall` on the native `agent-loop` tool hook: Tool Request → Hard Policy → Decision → Bound Approval → Execute → Ledger Audit. `DENY` calls are final and never approvable; `GATE` calls require a content-bound, single-use approval.
 
 ```bash
 # Approve one gated tool call, bound to tool name + canonical JSON args (single-use, expiring)
 node lib/cli/main.js firewall preapprove shell '{"command":"curl https://example.com"}'
 ```
 
-- **Ledger audit:** policy/decision and approval/granted events are appended for every mediated call.
+- **Ledger audit:** when a ledger is configured, mediated calls record policy decisions and consumed approvals.
 - **Pluggable sandbox providers:** `EPOCH_SANDBOX_PROVIDER=seatbelt` (default) resolves; unavailable providers (e.g. `microvm`) fail closed at startup instead of falling back (I6).
-- **Sandbox lifecycle:** `pause()`/`resume()` gate `exec`, `fork()` clones a sandbox with its working-tree state for isolated Witness judging, `snapshot(label)` pins the tree under `refs/epoch/snapshots/<id>`.
+- **Sandbox lifecycle:** `pause()`/`resume()` gate `exec`, `fork()` clones a sandbox with its working-tree state for isolated Witness judging, `snapshot(label)` stages sandbox changes with `git add -A` and pins the tree under `refs/epoch/snapshots/<id>`. Pause does not suspend already-running processes.
 - **CI gates (`test/ci-static.test.ts`):** single-entrypoint check, event `@mode` dispatch contracts, committed architecture validity, deterministic performance budgets.
+
+The live Codex CLI adapter does **not** mediate opaque tool calls individually. No microVM provider is implemented. Installation applies checkout changes sequentially and does not guarantee rollback after an apply failure. See [VALIDATION.md](./VALIDATION.md) for verification results and remaining risks.
 
 ## Layout
 
