@@ -4,7 +4,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   SandboxError,
   type MissionId,
@@ -32,6 +32,8 @@ export function buildSeatbeltProfile(opts: {
   privateTmpDir: string
   allowNetwork: boolean
   extraWritePaths?: readonly string[]
+  extraReadPaths?: readonly string[]
+  denyReadPaths?: readonly string[]
 }): string {
   const home = homedir()
   const wt = realpathSync(opts.worktreePath)
@@ -47,10 +49,16 @@ export function buildSeatbeltProfile(opts: {
   const lines: string[] = [
     '(version 1)',
     '(allow default)',
-    // Deny sensitive credential reads
+    // Deny sensitive credential directories and files
     `(deny file-read* (subpath "${escapeSbpl(join(home, '.ssh'))}"))`,
     `(deny file-read* (subpath "${escapeSbpl(join(home, '.aws'))}"))`,
     `(deny file-read* (subpath "${escapeSbpl(join(home, '.gnupg'))}"))`,
+    `(deny file-read* (subpath "${escapeSbpl(join(home, '.config', 'gh'))}"))`,
+    `(deny file-read* (subpath "${escapeSbpl(join(home, 'Library', 'Keychains'))}"))`,
+    `(deny file-read* (literal "${escapeSbpl(join(home, '.netrc'))}"))`,
+    `(deny file-read* (literal "${escapeSbpl(join(home, '.npmrc'))}"))`,
+    ...(opts.denyReadPaths ?? []).map((p) => `(deny file-read* (literal "${escapeSbpl(p)}"))`),
+    ...(opts.extraReadPaths ?? []).map((p) => `(allow file-read* (subpath "${escapeSbpl(p)}"))`),
     // Deny all writes everywhere, then re-allow strictly inside the mission worktree, its git admin dir, and its private tmpdir
     '(deny file-write*)',
     '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))',
@@ -140,7 +148,7 @@ export function runWithProcessGroupTimeout(
 
 export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
   readonly id = 'sandbox-seatbelt'
-  private readonly metaByHandle = new Map<string, { gitAdminDir: string; privateTmpDir: string }>()
+  private readonly metaByHandle = new Map<string, { repoRoot: string; gitAdminDir: string; privateTmpDir: string }>()
 
   async create(spec: {
     repoRoot: string
@@ -197,6 +205,7 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
     mkdirSync(privateTmpDir, { recursive: true })
     const realPrivateTmp = realpathSync(privateTmpDir)
     this.metaByHandle.set(spec.missionId, {
+      repoRoot: ws.repoRoot,
       gitAdminDir: absGitAdmin,
       privateTmpDir: realPrivateTmp,
     })
@@ -238,11 +247,16 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
         throw new SandboxError('SEATBELT_UNAVAILABLE', `Seatbelt binary missing at ${SEATBELT_BIN}`)
       }
       const gitAdminDir = meta?.gitAdminDir ?? join(handle.worktreePath, '.git')
+      const repoEnvDeny = meta?.repoRoot
+        ? ['.env', '.env.local', '.env.production'].map((f) => join(meta.repoRoot, f))
+        : []
       const profile = buildSeatbeltProfile({
         worktreePath: handle.worktreePath,
         gitAdminDir,
         privateTmpDir,
         allowNetwork: opts.allowNetwork ?? false,
+        extraReadPaths: opts.extraReadPaths,
+        denyReadPaths: repoEnvDeny,
       })
       return runWithProcessGroupTimeout(SEATBELT_BIN, ['-p', profile, '--', ...argv], {
         cwd,
@@ -259,11 +273,18 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
   }
 
   async destroy(handle: SandboxHandle): Promise<void> {
-    const repoRoot = execFileSync('git', ['rev-parse', '--git-common-dir'], {
-      cwd: handle.worktreePath,
-      encoding: 'utf8',
-    }).trim()
-    const mainRoot = repoRoot.endsWith('/.git') ? repoRoot.slice(0, -5) : repoRoot
+    const meta = this.metaByHandle.get(handle.id)
+    let mainRoot = meta?.repoRoot
+    if (!mainRoot && existsSync(handle.worktreePath)) {
+      const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+        cwd: handle.worktreePath,
+        encoding: 'utf8',
+      }).trim()
+      mainRoot = commonDir.endsWith('/.git') ? commonDir.slice(0, -5) : commonDir
+    }
+    if (!mainRoot) {
+      mainRoot = dirname(dirname(dirname(handle.worktreePath)))
+    }
 
     try {
       execFileSync('git', ['worktree', 'remove', '--force', handle.worktreePath], {
@@ -273,6 +294,15 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
       })
     } catch {
       rmSync(handle.worktreePath, { recursive: true, force: true })
+      try {
+        execFileSync('git', ['worktree', 'prune'], {
+          cwd: mainRoot,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      } catch {
+        // Ignore prune failure if repo root no longer exists.
+      }
     }
     try {
       execFileSync('git', ['branch', '-D', handle.branchName], {
@@ -283,9 +313,9 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
     } catch {
       // Branch may already be removed.
     }
-    const meta = this.metaByHandle.get(handle.id)
-    if (meta?.privateTmpDir) {
-      rmSync(meta.privateTmpDir, { recursive: true, force: true })
+    const tmpDir = meta?.privateTmpDir ?? handle.privateTmpDir
+    if (tmpDir) {
+      rmSync(tmpDir, { recursive: true, force: true })
     }
     this.metaByHandle.delete(handle.id)
   }

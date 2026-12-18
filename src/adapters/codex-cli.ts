@@ -13,6 +13,7 @@ import {
   type AgentRunResult,
   type SandboxHandle,
   type SandboxProvider,
+  type SessionId,
 } from '../types.ts'
 import { SessionLedger } from '../ledger/session-log.ts'
 
@@ -49,9 +50,11 @@ export class CodexCliAgentAdapter implements AgentAdapter {
     prompt: string
     timeoutMs: number
     extraReadPaths?: string[]
+    ledger?: SessionLedger
+    sessionId?: SessionId
   }): Promise<AgentRunResult> {
-    const sessionId = asSessionId(`session-${randomUUID()}`)
-    const ledger = new SessionLedger({ epochId: asEpochId(`epoch-${sessionId}`) })
+    const sessionId = input.sessionId ?? asSessionId(`session-${randomUUID()}`)
+    const ledger = input.ledger ?? new SessionLedger({ epochId: asEpochId(`epoch-${sessionId}`) })
 
     ledger.append('session/open', {
       sessionId,
@@ -59,8 +62,17 @@ export class CodexCliAgentAdapter implements AgentAdapter {
       providerTarget: this.id,
       isSimulated: false,
     })
+    ledger.append('epoch/open', {
+      baselineCommit: input.sandbox.baselineCommit,
+    })
     ledger.append('turn/start', { turn: 1 })
     ledger.append('step/start', { turn: 1, step: 1 })
+    ledger.append('request/header', {
+      turn: 1,
+      step: 1,
+      model: this.command,
+      allowedTools: ['codex_shell', 'codex_file_change', 'codex_mcp_tool'],
+    })
     ledger.append('user/message', {
       turn: 1,
       step: 1,
@@ -91,6 +103,7 @@ export class CodexCliAgentAdapter implements AgentAdapter {
 
     let outputText = ''
     let toolCounter = 0
+    let turnFailedError: string | undefined
 
     for (const line of res.stdout.split('\n')) {
       const trimmed = line.trim()
@@ -100,7 +113,10 @@ export class CodexCliAgentAdapter implements AgentAdapter {
         const type = String(parsed['type'] ?? '')
         const item = parsed['item'] as Record<string, unknown> | undefined
 
-        if (type === 'item.completed' && item) {
+        if (type === 'turn.failed' || type === 'error') {
+          const errObj = parsed['error'] as Record<string, unknown> | undefined
+          turnFailedError = String(errObj?.['message'] ?? parsed['message'] ?? type)
+        } else if (type === 'item.completed' && item) {
           const itemType = String(item['type'] ?? '')
           if (itemType === 'agent_message' && typeof item['text'] === 'string') {
             outputText = item['text']
@@ -125,6 +141,55 @@ export class CodexCliAgentAdapter implements AgentAdapter {
               content: [{ type: 'text', text: aggOut }],
               isError: exitCode !== 0,
             })
+          } else if (itemType === 'file_change') {
+            toolCounter += 1
+            const callId = asToolCallId(`codex-file-${toolCounter}`)
+            const changes = Array.isArray(item['changes']) ? item['changes'] : []
+            const paths = changes
+              .map((c) => (typeof (c as { path?: unknown })?.path === 'string' ? (c as { path: string }).path : ''))
+              .filter(Boolean)
+            ledger.append('tool/call', {
+              turn: 1,
+              step: 1,
+              callId,
+              name: 'codex_file_change',
+              arguments: JSON.stringify({ changes }),
+            })
+            const ev = ledger.append('tool/result', {
+              turn: 1,
+              step: 1,
+              callId,
+              name: 'codex_file_change',
+              content: [{ type: 'text', text: `Changed ${paths.join(', ') || 'files'}` }],
+              isError: false,
+              mutated: true,
+              witnessId: 'epoch-witness',
+            })
+            ledger.append('epoch/mutated', {
+              lastMutationSeq: ev.seq as number,
+              toolName: 'codex_file_change',
+              paths,
+            })
+          } else if (itemType === 'mcp_tool_call') {
+            toolCounter += 1
+            const callId = asToolCallId(`codex-mcp-${toolCounter}`)
+            const toolName = String(item['tool'] ?? item['name'] ?? 'codex_mcp_tool')
+            const isError = item['status'] === 'failed' || Boolean(item['error'])
+            ledger.append('tool/call', {
+              turn: 1,
+              step: 1,
+              callId,
+              name: toolName,
+              arguments: JSON.stringify(item['arguments'] ?? {}),
+            })
+            ledger.append('tool/result', {
+              turn: 1,
+              step: 1,
+              callId,
+              name: toolName,
+              content: [{ type: 'text', text: JSON.stringify(item['result'] ?? item['error'] ?? '') }],
+              isError,
+            })
           }
         }
       } catch {
@@ -140,7 +205,11 @@ export class CodexCliAgentAdapter implements AgentAdapter {
     })
     ledger.append('step/end', { turn: 1, step: 1 })
 
-    const finalReasonKind = res.timedOut ? 'blocked' : res.exitCode === 0 ? 'completed' : 'error'
+    const finalReasonKind = res.timedOut
+      ? 'blocked'
+      : res.exitCode === 0 && !turnFailedError
+        ? 'completed'
+        : 'error'
     ledger.append('turn/end', {
       turn: 1,
       reason:
@@ -148,7 +217,7 @@ export class CodexCliAgentAdapter implements AgentAdapter {
           ? { kind: 'completed' }
           : finalReasonKind === 'blocked'
             ? { kind: 'blocked', detail: `Process-group timeout (${input.timeoutMs}ms)` }
-            : { kind: 'error', code: 'CLI_EXIT', message: res.stderr.trim() || `exit ${res.exitCode}` },
+            : { kind: 'error', code: 'CLI_EXIT', message: turnFailedError || res.stderr.trim() || `exit ${res.exitCode}` },
     })
 
     return {

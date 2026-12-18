@@ -2,12 +2,26 @@
 // boundary diff policy inspection, repository apply lock, drift re-check, and atomic apply/rollback.
 
 import { execFileSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import {
   asMissionId,
   HarnessError,
+  type DecisionProvider,
   type MissionId,
   type PolicyEvaluation,
   type ProofAttestation,
@@ -17,7 +31,7 @@ import {
 } from '../types.ts'
 import { sha256Hex } from '../ledger/canonical.ts'
 import { ApprovalStore, type OperationHashInput } from '../authority/approvals.ts'
-import { HardPolicyEngine } from '../authority/policy.ts'
+import { HardPolicyEngine, resolveAuthority } from '../authority/policy.ts'
 import { ensureSuitLayout, getWorkspacePaths, type WorkspacePaths } from '../authority/workspace.ts'
 
 export type MissionState =
@@ -50,6 +64,7 @@ export interface MissionDiffInspection {
   diffSha256: string
   diffLineCount: number
   policy: PolicyEvaluation
+  decision?: PolicyEvaluation
   requiredApproval?: OperationHashInput
 }
 
@@ -79,6 +94,37 @@ const VALID_TRANSITIONS: Record<MissionState, readonly MissionState[]> = {
   ABORTED: [],
 }
 
+interface PorcelainEntry {
+  x: string
+  y: string
+  path: string
+  origPath?: string
+}
+
+function parsePorcelainZ(cwd: string): PorcelainEntry[] {
+  const raw = execFileSync('git', ['status', '--porcelain=v1', '-uall', '-z'], {
+    cwd,
+    encoding: 'utf8',
+  })
+  const tokens = raw.split('\0')
+  const entries: PorcelainEntry[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (!tok) continue
+    const x = tok[0] ?? ' '
+    const y = tok[1] ?? ' '
+    const filePath = tok.slice(3)
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+      const origPath = tokens[i + 1]
+      i += 1
+      entries.push({ x, y, path: filePath, origPath })
+    } else {
+      entries.push({ x, y, path: filePath })
+    }
+  }
+  return entries
+}
+
 export function capturePreflightBaseline(repoRoot: string): PreflightBaseline {
   const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
     cwd: repoRoot,
@@ -88,25 +134,18 @@ export function capturePreflightBaseline(repoRoot: string): PreflightBaseline {
     cwd: repoRoot,
     encoding: 'utf8',
   }).trim()
-  const statusOut = execFileSync('git', ['status', '--porcelain=v1'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-  })
 
   const staged: string[] = []
   const unstaged: string[] = []
   const untracked: string[] = []
 
-  for (const line of statusOut.split('\n')) {
-    if (!line.trim()) continue
-    const x = line[0]
-    const y = line[1]
-    const filePath = line.slice(3).trim()
-    if (x === '?' && y === '?') {
-      untracked.push(filePath)
+  for (const entry of parsePorcelainZ(repoRoot)) {
+    if (entry.x === '?' && entry.y === '?') {
+      untracked.push(entry.path)
     } else {
-      if (x && x !== ' ') staged.push(filePath)
-      if (y && y !== ' ') unstaged.push(filePath)
+      if (entry.x !== ' ') staged.push(entry.path)
+      if (entry.y !== ' ') unstaged.push(entry.path)
+      if (entry.origPath) staged.push(entry.origPath)
     }
   }
 
@@ -120,20 +159,34 @@ export function capturePreflightBaseline(repoRoot: string): PreflightBaseline {
   }
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM means the process exists under another user; ESRCH means it is gone.
+    return (err as { code?: string })?.code === 'EPERM'
+  }
+}
+
 export class MissionEngine {
   readonly ws: WorkspacePaths
   readonly policy: HardPolicyEngine
+  readonly decisionProvider?: DecisionProvider
   readonly approvals: ApprovalStore
   readonly sandboxProvider: SandboxProvider
 
   constructor(opts: {
     repoRoot: string
     policy: HardPolicyEngine
+    decisionProvider?: DecisionProvider
     sandboxProvider: SandboxProvider
   }) {
     this.ws = getWorkspacePaths(opts.repoRoot)
     ensureSuitLayout(this.ws)
     this.policy = opts.policy
+    this.decisionProvider = opts.decisionProvider
     this.approvals = new ApprovalStore(this.ws.approvalsDir)
     this.sandboxProvider = opts.sandboxProvider
   }
@@ -175,29 +228,43 @@ export class MissionEngine {
       throw new HarnessError('MISSION_NOT_ACTIVE', `Mission ${record.missionId} has no active sandbox`)
     }
     const wt = record.sandbox.worktreePath
-    // Include untracked files in diff inspection without modifying baseline repo.
-    const statusOut = execFileSync('git', ['status', '--porcelain=v1'], { cwd: wt, encoding: 'utf8' })
+    // Enumerate every untracked file (-uall) and NUL-delimited path (-z) without mangling spaces/renames.
     const added: string[] = []
+    const untracked: string[] = []
     const modified: string[] = []
     const deleted: string[] = []
 
-    for (const line of statusOut.split('\n')) {
-      if (!line.trim()) continue
-      const xy = line.slice(0, 2)
-      const file = line.slice(3).trim()
-      if (xy === '??' || xy.includes('A')) added.push(file)
-      else if (xy.includes('D')) deleted.push(file)
-      else modified.push(file)
+    for (const entry of parsePorcelainZ(wt)) {
+      if (entry.x === '?' && entry.y === '?') {
+        added.push(entry.path)
+        untracked.push(entry.path)
+      } else if (entry.x === 'A' || entry.y === 'A') {
+        added.push(entry.path)
+      } else if (entry.x === 'D' || entry.y === 'D') {
+        deleted.push(entry.path)
+      } else if (entry.x === 'R' || entry.y === 'R') {
+        added.push(entry.path)
+        if (entry.origPath) deleted.push(entry.origPath)
+      } else {
+        modified.push(entry.path)
+      }
     }
 
     const allTouched = [...new Set([...added, ...modified, ...deleted])].sort()
 
-    // Compute canonical patch covering tracked changes + untracked files
+    // `git diff baseline` already includes tracked modifications, staged additions, and deletions;
+    // append only untracked files so staged additions are not double-counted.
     let diffText = execFileSync('git', ['diff', record.baseline.headCommit], { cwd: wt, encoding: 'utf8' })
-    for (const file of added) {
+    for (const file of untracked) {
       const abs = join(wt, file)
-      if (existsSync(abs)) {
-        diffText += `\n--- /dev/null\n+++ b/${file}\n${readFileSync(abs, 'utf8')}\n`
+      if (!existsSync(abs)) continue
+      const st = lstatSync(abs)
+      if (st.isDirectory()) continue
+      if (st.isSymbolicLink()) {
+        diffText += `\n--- /dev/null\n+++ b/${file}\n[symlink]\n`
+      } else {
+        const rawBuf = readFileSync(abs)
+        diffText += `\n--- /dev/null\n+++ b/${file}\n${rawBuf.toString('utf8')}\n`
       }
     }
     const diffSha256 = sha256Hex(diffText)
@@ -236,6 +303,23 @@ export class MissionEngine {
       }
     }
 
+    // Evaluate DecisionProvider contextually; Invariant I2 guarantees it can only tighten Hard Policy.
+    let decisionEval: PolicyEvaluation | undefined
+    if (this.decisionProvider && allTouched.length > 0) {
+      decisionEval = this.decisionProvider.evaluate({
+        category: policyEval.category ?? 'file_mutation',
+        targets: allTouched,
+      })
+      const effectiveAction = resolveAuthority({
+        hardPolicy: policyEval.action,
+        hasValidApproval: false,
+        deterministicDecision: decisionEval.action,
+      })
+      if (effectiveAction !== policyEval.action) {
+        policyEval = { ...decisionEval, action: effectiveAction, normalizedTargets: allTouched }
+      }
+    }
+
     const requiredApproval: OperationHashInput | undefined =
       policyEval.action === 'GATE'
         ? {
@@ -256,6 +340,7 @@ export class MissionEngine {
       diffSha256,
       diffLineCount,
       policy: policyEval,
+      decision: decisionEval,
       requiredApproval,
     }
   }
@@ -317,7 +402,17 @@ export class MissionEngine {
     }
 
     // 4. Acquire repository apply lock and re-check HEAD + touched files for drift
-    const releaseLock = this.acquireApplyLock(record.missionId)
+    let releaseLock: () => void
+    try {
+      releaseLock = this.acquireApplyLock(record.missionId)
+    } catch (err) {
+      if (err instanceof HarnessError && err.code === 'APPLY_LOCK_HELD') {
+        record.blockReason = `APPLY_LOCK_HELD: ${err.message}; preserving worktree ${record.sandbox.worktreePath}`
+        this.transition(record, 'BLOCKED')
+        return { applied: false, state: record.state, reason: record.blockReason }
+      }
+      throw err
+    }
     try {
       const currentHead = execFileSync('git', ['rev-parse', 'HEAD'], {
         cwd: this.ws.repoRoot,
@@ -359,12 +454,13 @@ export class MissionEngine {
         this.approvals.consume(inspection.requiredApproval)
       }
 
-      // Copy added/modified files & remove deleted files from sandbox -> main repo, then single atomic commit
+      // Copy added/modified files (binary-safe, preserving mode) & remove deleted files, then single atomic commit
       for (const rel of [...inspection.added, ...inspection.modified]) {
         const srcPath = join(record.sandbox.worktreePath, rel)
         const dstPath = join(this.ws.repoRoot, rel)
         mkdirSync(dirname(dstPath), { recursive: true })
-        writeFileSync(dstPath, readFileSync(srcPath, 'utf8'), { encoding: 'utf8' })
+        writeFileSync(dstPath, readFileSync(srcPath))
+        chmodSync(dstPath, statSync(srcPath).mode & 0o777)
       }
       for (const rel of inspection.deleted) {
         const dstPath = join(this.ws.repoRoot, rel)
@@ -420,26 +516,54 @@ export class MissionEngine {
     this.save(record)
   }
 
+  load(missionId: MissionId): MissionRecord {
+    const file = join(this.ws.missionsDir, `${missionId}.json`)
+    if (!existsSync(file)) {
+      throw new HarnessError('MISSION_NOT_FOUND', `Mission '${missionId}' not found`)
+    }
+    return JSON.parse(readFileSync(file, 'utf8')) as MissionRecord
+  }
+
+  listMissions(): MissionRecord[] {
+    if (!existsSync(this.ws.missionsDir)) return []
+    return readdirSync(this.ws.missionsDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => JSON.parse(readFileSync(join(this.ws.missionsDir, f), 'utf8')) as MissionRecord)
+  }
+
   private acquireApplyLock(missionId: MissionId): () => void {
     const lockPath = join(this.ws.locksDir, 'apply.lock')
-    let fd: number
-    try {
-      // Atomic O_CREAT | O_EXCL lock acquisition
-      fd = openSync(lockPath, 'wx', 0o600)
-      writeFileSync(lockPath, JSON.stringify({ missionId, pid: process.pid, ts: new Date().toISOString() }), {
-        encoding: 'utf8',
-      })
-      closeSync(fd)
-    } catch {
-      throw new HarnessError('APPLY_LOCK_HELD', `Repository apply lock '${lockPath}' is currently held by another mission`)
-    }
-    return () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        unlinkSync(lockPath)
+        // Atomic O_CREAT | O_EXCL lock acquisition
+        const fd = openSync(lockPath, 'wx', 0o600)
+        writeFileSync(lockPath, JSON.stringify({ missionId, pid: process.pid, ts: new Date().toISOString() }), {
+          encoding: 'utf8',
+        })
+        closeSync(fd)
+        return () => {
+          try {
+            unlinkSync(lockPath)
+          } catch {
+            // Already removed.
+          }
+        }
       } catch {
-        // Already removed.
+        if (attempt === 0 && existsSync(lockPath)) {
+          try {
+            const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number }
+            if (typeof raw.pid === 'number' && !isPidAlive(raw.pid)) {
+              unlinkSync(lockPath)
+              continue
+            }
+          } catch {
+            // Corrupt lock file or race; fall through to APPLY_LOCK_HELD.
+          }
+        }
+        throw new HarnessError('APPLY_LOCK_HELD', `Repository apply lock '${lockPath}' is currently held by another mission`)
       }
     }
+    throw new HarnessError('APPLY_LOCK_HELD', `Repository apply lock '${lockPath}' is currently held by another mission`)
   }
 
   private save(record: MissionRecord): void {

@@ -14,13 +14,14 @@ import {
   type SessionSeq,
   type ToolCallRecord,
 } from '../types.ts'
-import { deriveMessages, verifyHashChain } from './session-log.ts'
+import { verifyHashChain } from './session-log.ts'
 
 export interface RolloutStep {
   seq: SessionSeq
   state: ModelMessage[]
   warrantMask: {
     allowedTools: string[]
+    deniedPatterns: string[]
     activeApprovals: string[]
   }
   action: {
@@ -52,7 +53,7 @@ export interface EpochRolloutRecord {
 
 export function deriveRollout(
   events: readonly HashChainedSessionEvent[],
-  opts: { denyPenalty?: number } = {},
+  opts: { denyPenalty?: number; deniedPatterns?: readonly string[] } = {},
 ): EpochRolloutRecord {
   const integrity = verifyHashChain(events)
   if (!integrity.valid) {
@@ -60,6 +61,7 @@ export function deriveRollout(
   }
 
   const denyPenalty = opts.denyPenalty ?? -0.25
+  const deniedPatterns = [...(opts.deniedPatterns ?? [])]
   let sessionId = asSessionId('session-unknown')
   let epochId = events[0]?.epochId ?? asEpochId('epoch-unknown')
   let baselineCommit = 'UNKNOWN'
@@ -70,7 +72,10 @@ export function deriveRollout(
   const activeApprovals = new Set<string>()
   const attestations: ProofAttestation[] = []
   const steps: RolloutStep[] = []
+  const runningMessages: ModelMessage[] = []
   let pendingPenalty = 0
+  let lastMutationSeq = 0
+  let lastAttestationSeq = 0
 
   for (let i = 0; i < events.length; i++) {
     const ev = events[i]!
@@ -84,6 +89,8 @@ export function deriveRollout(
       const p = ev.payload as SessionEventMap['epoch/open']
       baselineCommit = p.baselineCommit
       manifestSha256 = p.manifestSha256 ?? ''
+    } else if (ev.type === 'epoch/mutated') {
+      lastMutationSeq = Math.max(lastMutationSeq, ev.seq as number)
     } else if (ev.type === 'request/header') {
       const p = ev.payload as SessionEventMap['request/header']
       allowedTools = [...p.allowedTools]
@@ -93,15 +100,28 @@ export function deriveRollout(
     } else if (ev.type === 'policy/decision') {
       const p = ev.payload as SessionEventMap['policy/decision']
       if (p.evaluation.action === 'DENY') pendingPenalty += denyPenalty
+    } else if (ev.type === 'system/message') {
+      const p = ev.payload as SessionEventMap['system/message']
+      runningMessages.push({ role: 'system', content: p.content, source: { kind: 'system' } })
     } else if (ev.type === 'user/message') {
       const p = ev.payload as SessionEventMap['user/message']
       if (p.source.kind === 'verification-gate') pendingPenalty += denyPenalty
+      runningMessages.push({ role: 'user', content: p.content, source: p.source })
+    } else if (ev.type === 'tool/result') {
+      const p = ev.payload as SessionEventMap['tool/result']
+      runningMessages.push({
+        role: 'tool',
+        toolCallId: p.callId,
+        content: p.content,
+        isError: p.isError,
+      })
     } else if (ev.type === 'epoch/attested') {
       const p = ev.payload as SessionEventMap['epoch/attested']
       attestations.push(p.attestation)
+      lastAttestationSeq = Math.max(lastAttestationSeq, ev.seq as number)
     } else if (ev.type === 'assistant/message') {
       const p = ev.payload as SessionEventMap['assistant/message']
-      const state = deriveMessages(events.slice(0, i))
+      const state = runningMessages.map((m) => ({ ...m }))
       const callIds = new Set(p.toolCalls.map((tc) => tc.callId))
       const observations: RolloutStep['observations'] = []
       for (let j = i + 1; j < events.length; j++) {
@@ -124,6 +144,7 @@ export function deriveRollout(
         state,
         warrantMask: {
           allowedTools: [...allowedTools],
+          deniedPatterns: [...deniedPatterns],
           activeApprovals: [...activeApprovals],
         },
         action: {
@@ -133,14 +154,20 @@ export function deriveRollout(
         observations,
         stepReward: pendingPenalty,
       })
+      runningMessages.push({
+        role: 'assistant',
+        content: p.content,
+        toolCalls: p.toolCalls.length > 0 ? p.toolCalls : undefined,
+      })
       pendingPenalty = 0
     }
   }
 
   let terminalVerdict: ClaimVerdict = 'INSUFFICIENT'
+  const staleMutation = lastMutationSeq > lastAttestationSeq
   if (attestations.some((a) => a.verdict === 'CONTRADICTED')) {
     terminalVerdict = 'CONTRADICTED'
-  } else if (attestations.length > 0 && attestations.every((a) => a.verdict === 'SUPPORTED')) {
+  } else if (!staleMutation && attestations.length > 0 && attestations.every((a) => a.verdict === 'SUPPORTED')) {
     terminalVerdict = 'SUPPORTED'
   }
 

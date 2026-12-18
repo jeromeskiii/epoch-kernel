@@ -44,14 +44,21 @@ test('HardPolicyEngine: blocks escapes, symlinks, secrets, wrapper evasion, dest
       'DENY',
     )
 
-    // Wrapper evasion (sh -c, bash -c, eval) and env/sudo/global/git destructive commands
+    // Wrapper evasion (sh -c, bash -c, eval), redirections, command substitutions, flag-before-subcommand, chmod +s
     const deniedCommands = [
       'env',
       'printenv',
       'cat /proc/1/environ',
       'sudo ls',
+      'chmod +s script.sh',
+      'cat id_rsa',
+      'echo x >.env',
+      'echo x >.suit/policy.yaml',
+      'echo $(cat .env)',
       'npm install -g typescript',
+      'npm --prefix /tmp install -g typescript',
       'git push --force origin main',
+      'git -C . push --force origin main',
       'git push -f origin main',
       'git reset --hard HEAD~1',
       'git clean -fd',
@@ -62,6 +69,26 @@ test('HardPolicyEngine: blocks escapes, symlinks, secrets, wrapper evasion, dest
       const ev = policy.evaluateCommand({ rawCommand: cmd, cwd: ws, boundaryRoot: ws })
       assert.equal(ev.action, 'DENY', `expected DENY for command: ${cmd}`)
     }
+
+    // Tampering with .suit/missions or .suit/locks is denied
+    assert.equal(
+      policy.evaluateFileOperation({ operation: 'write', paths: ['.suit/missions/m1.json'], cwd: ws, boundaryRoot: ws }).action,
+      'DENY',
+    )
+
+    // policy.yaml loading tightens rules (cannot relax built-in ceiling)
+    const customPolicyFile = join(ws, '.suit', 'policy.yaml')
+    writeFileSync(
+      customPolicyFile,
+      ['version: 1', 'deny:', '  commands:', '    - "curl"', 'gate:', '  max_unapproved_lines: 50'].join('\n'),
+      'utf8',
+    )
+    const yamlPolicy = new HardPolicyEngine({ policyFile: customPolicyFile })
+    assert.equal(yamlPolicy.evaluateCommand({ rawCommand: 'curl https://example.com', cwd: ws, boundaryRoot: ws }).action, 'DENY')
+    assert.equal(
+      yamlPolicy.evaluateFileOperation({ operation: 'write', paths: ['src/a.ts'], cwd: ws, boundaryRoot: ws, diffLineCount: 80 }).action,
+      'GATE',
+    )
 
     // PWD / cwd escape detection
     assert.equal(

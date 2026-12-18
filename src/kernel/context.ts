@@ -105,6 +105,23 @@ export class Context {
     return dispatch(0, ...args)
   }
 
+  /** @mode waterfall (async) — awaited around-middleware delegating via next() or short-circuiting. */
+  async waterfallAsync<TArgs extends unknown[], TResult>(
+    event: string,
+    terminal: (...args: TArgs) => Promise<TResult> | TResult,
+    ...args: TArgs
+  ): Promise<TResult> {
+    const chain = [...(this.listeners.get(event) ?? [])]
+    const dispatch = async (idx: number, ...curArgs: TArgs): Promise<TResult> => {
+      if (idx >= chain.length) return await terminal(...curArgs)
+      const fn = chain[idx]!
+      return (await fn(...curArgs, (...nextArgs: TArgs) =>
+        dispatch(idx + 1, ...(nextArgs.length > 0 ? nextArgs : curArgs)),
+      )) as TResult
+    }
+    return dispatch(0, ...args)
+  }
+
   /** @mode parallel — awaited concurrent fan-out, void return. */
   async parallel(event: string, ...args: unknown[]): Promise<void> {
     const chain = [...(this.listeners.get(event) ?? [])]

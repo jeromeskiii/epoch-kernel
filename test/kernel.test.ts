@@ -47,6 +47,10 @@ test('Context: all 5 event dispatch modes (emit, waterfall, parallel, serial, ba
   assert.equal(ctx.waterfall('w', (n: number) => n, 5), 13)
   assert.equal(ctx.waterfall('w', (n: number) => n, 60), -1)
 
+  // waterfallAsync
+  ctx.on('wa', async (x, next) => (next as (n: number) => Promise<number>)((x as number) + 1))
+  assert.equal(await ctx.waterfallAsync('wa', async (n: number) => n * 10, 4), 50)
+
   // parallel
   const par: string[] = []
   ctx.on('p', async () => {

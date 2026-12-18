@@ -26,6 +26,8 @@ export interface ResolvedProfileConfig {
 const BUILTIN_BUNDLES: Record<string, PluginEntry[]> = {
   base: [
     { id: 'policy', plugin: 'hard-policy', config: { policyFile: '.suit/policy.yaml' } },
+    { id: 'decision', plugin: 'deterministic-decision', config: { maxTopLevelDirsWithoutGate: 5, maxCoreFilesWithoutGate: 3 } },
+    { id: 'context', plugin: 'tiered-context', config: { maxToolChars: 1600, maxToolLines: 30 } },
     { id: 'ledger', plugin: 'epoch-ledger', config: { formatVersion: 1 } },
     { id: 'sandbox', plugin: 'sandbox-seatbelt', config: { mode: 'seatbelt', requireSandbox: true } },
     { id: 'verifier', plugin: 'semantic-verifier', config: { defaultTier: 'fast' } },

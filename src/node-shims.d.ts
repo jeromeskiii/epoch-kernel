@@ -53,9 +53,11 @@ declare module 'node:fs' {
     isDirectory(): boolean
     isSymbolicLink(): boolean
     size: number
+    mode: number
   }
   export function existsSync(p: string): boolean
   export function mkdirSync(p: string, opts?: { recursive?: boolean }): void
+  export function readFileSync(p: string): Buffer
   export function readFileSync(p: string, encoding: 'utf8'): string
   export function writeFileSync(p: string, data: string | Uint8Array, opts?: { encoding?: 'utf8'; flag?: string; mode?: number }): void
   export function appendFileSync(p: string, data: string, encoding?: 'utf8'): void

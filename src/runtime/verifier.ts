@@ -20,6 +20,7 @@ import {
   type WitnessContract,
 } from '../types.ts'
 import { sha256Hex } from '../ledger/canonical.ts'
+import { verifyHashChain } from '../ledger/session-log.ts'
 
 export interface CanaryFixture {
   readonly value: string
@@ -74,11 +75,13 @@ export class SemanticVerifier implements Verifier {
       }
     }
 
-    // Detect silent 0-test runs across node:test, vitest, jest, pytest
+    // Detect silent 0-test runs across node:test, vitest, jest, pytest, unittest, mocha
     const zeroPatterns = [
       /# tests 0\b/i,
       /collected 0 items/i,
-      /0 passed\b/i,
+      /\b0 passed\b/i,
+      /\b0 passing\b/i,
+      /Ran 0 tests\b/i,
       /Test Files\s+0\b/i,
       /Tests:\s+0 total/i,
       /No test files found/i,
@@ -112,7 +115,8 @@ export class SemanticVerifier implements Verifier {
     // Extract positive test count if present
     const countMatch =
       input.commandOutput.match(/# pass (\d+)/i) ??
-      input.commandOutput.match(/(\d+)\s+passed/i)
+      input.commandOutput.match(/(\d+)\s+pass(?:ed|ing)/i) ??
+      input.commandOutput.match(/Ran (\d+) tests?\b/i)
     const testsCollected = countMatch ? Number(countMatch[1]) : undefined
 
     return {
@@ -172,6 +176,12 @@ export class EpochWitness implements WitnessContract {
       return makeAttestation('INSUFFICIENT', 'Capability is opaque (no Witness contract registered)')
     }
 
+    // Ledger cryptographic integrity check before trusting any event claims.
+    const chainCheck = verifyHashChain(input.events)
+    if (!chainCheck.valid) {
+      return makeAttestation('CONTRADICTED', `Session ledger hash chain invalid: ${chainCheck.reason}`)
+    }
+
     // Link 1 — Receipt: opening session/open with fresh session-<uuid>
     const openEv = input.events.find((e) => e.type === 'session/open')
     if (!openEv) {
@@ -219,11 +229,20 @@ export class EpochWitness implements WitnessContract {
         }
       }
 
-      const touchedFixture = toolCalls.some((tc) =>
-        (tc.payload as SessionEventMap['tool/call']).arguments.includes(input.canary!.fixturePath),
+      const fixtureCallIds = new Set(
+        toolCalls
+          .filter((tc) => (tc.payload as SessionEventMap['tool/call']).arguments.includes(input.canary!.fixturePath))
+          .map((tc) => (tc.payload as SessionEventMap['tool/call']).callId),
       )
-      if (!touchedFixture) {
+      if (fixtureCallIds.size === 0) {
         return makeAttestation('CONTRADICTED', `Canary fixture path '${input.canary.fixturePath}' was never accessed by a tool/call`)
+      }
+      const fixtureResultOk = toolResults.some((tr) => {
+        const p = tr.payload as SessionEventMap['tool/result']
+        return fixtureCallIds.has(p.callId) && !p.isError
+      })
+      if (!fixtureResultOk) {
+        return makeAttestation('CONTRADICTED', `Canary fixture tool/call for '${input.canary.fixturePath}' did not succeed`)
       }
 
       const assistantText = input.events

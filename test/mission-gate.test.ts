@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { asEpochId, asMissionId, asSessionId, asToolCallId } from '../src/types.ts'
@@ -118,6 +118,20 @@ test('MissionEngine: preflight dirty isolation, DENY rollback, GATE bound approv
     assert.equal(denyRes.state, 'ROLLED_BACK')
     assert.equal(existsSync(join(repo, '.env')), false)
 
+    // 1b. Untracked secret inside a new subdirectory (sub/.env) must be enumerated and DENIED (-uall)
+    const mSubDeny = engine.create('touch nested secret')
+    await engine.start(mSubDeny, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
+    mkdirSync(join(mSubDeny.sandbox!.worktreePath, 'nested'), { recursive: true })
+    writeFileSync(join(mSubDeny.sandbox!.worktreePath, 'nested', '.env'), 'SECRET=1\n', 'utf8')
+    const subDenyRes = await engine.verifyAndApply(mSubDeny, {
+      verifier: supportedVerifier,
+      attestations: [supportedAttestation],
+      commitMessage: 'should not apply nested .env',
+    })
+    assert.equal(subDenyRes.applied, false)
+    assert.equal(subDenyRes.state, 'ROLLED_BACK')
+    assert.equal(existsSync(join(repo, 'nested', '.env')), false)
+
     // 2. GATE path (package-lock.json) -> BLOCKED until operation_hash approval granted -> COMPLETED atomic commit
     const mGate = engine.create('update lockfile')
     await engine.start(mGate, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
@@ -173,6 +187,10 @@ test('SemanticVerifier & EpochWitness: catches 0 tests, missing artifacts, canar
     const verifier = new SemanticVerifier()
     assert.equal(
       verifier.verify({ tier: 'fast', cwd: dir, commandOutput: '# tests 0\n# pass 0', exitCode: 0 }).status,
+      'SUSPICIOUS',
+    )
+    assert.equal(
+      verifier.verify({ tier: 'fast', cwd: dir, commandOutput: 'Ran 0 tests in 0.001s', exitCode: 0 }).status,
       'SUSPICIOUS',
     )
     assert.equal(
@@ -256,6 +274,18 @@ test('SemanticVerifier & EpochWitness: catches 0 tests, missing artifacts, canar
     })
     assert.equal(opaqueAtt.verdict, 'INSUFFICIENT')
     assert.equal(opaqueAtt.rewardDelta, 0)
+
+    // Tampered ledger event -> CONTRADICTED
+    const tamperedEvents = ledger.events().map((ev, idx) =>
+      idx === 1 ? { ...ev, payload: { ...(ev.payload as object), tampered: true } } : ev,
+    ) as typeof ledger extends { events(): infer E } ? E : never
+    const tamperedAtt = await witness.verify({
+      epochId: asEpochId('ep-w1'),
+      events: tamperedEvents,
+      manifest,
+    })
+    assert.equal(tamperedAtt.verdict, 'CONTRADICTED')
+    assert.match(tamperedAtt.reason, /hash chain invalid/i)
   } finally {
     canary.cleanup()
     rmSync(dir, { recursive: true, force: true })
@@ -318,5 +348,50 @@ test('verification-gate: blocks turn completion after mutating edit until verifi
     finalReasonKind: 'completed',
   })
   assert.equal(gate.canClaimRunning(sessionId), true)
+
+  // maxSteps exhaustion without completion returns partial, not completed
+  tools.register({
+    name: 'read_note',
+    description: 'Read-only tool',
+    mutating: false,
+    parameters: { path: { type: 'string', required: true } },
+    async execute() {
+      return { ok: true }
+    },
+    render() {
+      return [{ type: 'text', text: 'read note' }]
+    },
+  })
+  const ledgerMax = new SessionLedger({ epochId: asEpochId('ep-max') })
+  const maxTurn = await runAgentTurn({
+    ctx,
+    sessionId: asSessionId('session-max'),
+    ledger: ledgerMax,
+    llm: new LlmReplayAdapter([
+      { toolCalls: [{ name: 'read_note', argumentsJson: '{"path":"b.ts"}' }] },
+      { toolCalls: [{ name: 'read_note', argumentsJson: '{"path":"c.ts"}' }] },
+    ]),
+    tools,
+    model: 'llm-replay',
+    cwd: process.cwd(),
+    systemPrompt: 'sys',
+    userPrompt: 'loop',
+    maxSteps: 1,
+  })
+  assert.equal(maxTurn.reason.kind, 'partial')
+  // Second turn on same ledger must not duplicate system/message
+  await runAgentTurn({
+    ctx,
+    sessionId: asSessionId('session-max'),
+    ledger: ledgerMax,
+    llm: new LlmReplayAdapter([{ text: 'done' }]),
+    tools,
+    model: 'llm-replay',
+    cwd: process.cwd(),
+    systemPrompt: 'sys',
+    userPrompt: 'finish',
+  })
+  assert.equal(ledgerMax.events().filter((e) => e.type === 'system/message').length, 1)
+
   ctx.disposeAll()
 })

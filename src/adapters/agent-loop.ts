@@ -5,6 +5,7 @@ import {
   asToolCallId,
   HarnessError,
   type ContentBlock,
+  type ContextProvider,
   type LlmAdapter,
   type MessageSource,
   type SessionId,
@@ -59,6 +60,7 @@ export interface RunTurnOptions {
   userPrompt: string
   maxSteps?: number
   signal?: AbortSignal
+  contextProvider?: ContextProvider
 }
 
 export interface RunTurnResult {
@@ -66,6 +68,18 @@ export interface RunTurnResult {
   steps: number
   reason: TurnEndReason
   finalText: string
+}
+
+function toolCallsPresentInLastStep(ledger: SessionLedger): boolean {
+  const evs = ledger.events()
+  for (let i = evs.length - 1; i >= 0; i--) {
+    const ev = evs[i]!
+    if (ev.type === 'assistant/message') {
+      return (ev.payload as { toolCalls: unknown[] }).toolCalls.length > 0
+    }
+    if (ev.type === 'turn/start') break
+  }
+  return false
 }
 
 export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
@@ -77,6 +91,8 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     { content: [{ type: 'text', text: opts.userPrompt }], source: { kind: 'user' } },
   ]
   let forcedEnd: TurnEndReason | null = null
+  let completedNaturally = false
+  let pendingToolResults = false
   let step = 0
   let finalText = ''
 
@@ -97,12 +113,13 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     outer: while (step < maxSteps) {
       while (step < maxSteps) {
         const queued = inbox.splice(0, inbox.length)
-        if (queued.length === 0 && step > 0) break
+        if (queued.length === 0 && !pendingToolResults && step > 0) break
+        pendingToolResults = false
 
         step += 1
         opts.ledger.append('step/start', { turn, step })
 
-        if (step === 1 && opts.systemPrompt) {
+        if (step === 1 && opts.systemPrompt && !opts.ledger.events().some((e) => e.type === 'system/message')) {
           opts.ledger.append('system/message', {
             turn,
             step,
@@ -121,8 +138,13 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
           allowedTools: schemas.map((s) => s.name),
         })
 
-        // Invariant I3: model input is derived purely from the committed ledger.
-        const messages = deriveMessages(opts.ledger.events())
+        // Invariant I3: model input is derived purely from the committed ledger,
+        // optionally filtered by a pure ContextProvider projection (PIN/KEEP/COMPRESS/DISCARD).
+        const rawMessages = deriveMessages(opts.ledger.events())
+        const contextProvider =
+          opts.contextProvider ??
+          (opts.ctx.has('contextProvider') ? opts.ctx.get<ContextProvider>('contextProvider') : undefined)
+        const messages = contextProvider ? contextProvider.filter(rawMessages) : rawMessages
         const content: ContentBlock[] = []
         const callBuilders = new Map<string, { name: string; args: string }>()
         let usage: TokenUsage | undefined
@@ -219,28 +241,44 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
 
           try {
             const parsedArgs = (tc.arguments ? JSON.parse(tc.arguments) : {}) as Record<string, unknown>
-            const pre = opts.ctx.waterfall(
+            const pre = await opts.ctx.waterfallAsync(
               'tools/pre-execute',
-              (req: { name: string; args: Record<string, unknown> }) => ({ allowed: true, reason: '', req }),
+              async (req: { name: string; args: Record<string, unknown> }) => ({ allowed: true, reason: '', req }),
               { name: tc.name, args: parsedArgs },
             )
             if (!pre.allowed) {
               throw new HarnessError('POLICY_DENIED', pre.reason || `Tool '${tc.name}' denied by policy`)
             }
-            const value = await tool.execute(pre.req.args, { signal: opts.signal, cwd: opts.cwd })
+            const value = await opts.ctx.waterfallAsync(
+              'tools/execute',
+              async (req: { name: string; args: Record<string, unknown> }) =>
+                tool.execute(req.args, { signal: opts.signal, cwd: opts.cwd }),
+              pre.req,
+            )
             const rendered = tool.render(pre.req.args, value)
             const meta = tool.presentationMeta ? tool.presentationMeta(pre.req.args, value) : undefined
+            const post = await opts.ctx.waterfallAsync(
+              'tools/post-execute',
+              async (out: { content: ContentBlock[]; meta?: typeof meta }) => out,
+              { content: rendered, meta },
+            )
             const ev = opts.ledger.append('tool/result', {
               turn,
               step,
               callId: tc.callId,
               name: tc.name,
-              content: rendered,
+              content: post.content,
               isError: false,
-              meta,
+              meta: post.meta,
               mutated: tool.mutating,
               witnessId: tool.witnessId,
             })
+            if (tool.mutating) {
+              opts.ledger.append('epoch/mutated', {
+                lastMutationSeq: ev.seq as number,
+                toolName: tc.name,
+              })
+            }
             opts.ctx.emit('tools/result', {
               sessionId: opts.sessionId,
               seq: ev.seq as number,
@@ -271,15 +309,28 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
         }
 
         opts.ledger.append('step/end', { turn, step })
-        if (toolCalls.length === 0 && inbox.length === 0) break
+        pendingToolResults = toolCalls.length > 0
+        if (!pendingToolResults && inbox.length === 0) break
       }
 
       // Serial completion guard (`agent/turn-stopping`)
       const decisions = await opts.ctx.serial<string>('agent/turn-stopping', stoppingHandle)
       if (decisions.includes('continue') && inbox.length > 0) {
+        if (step >= maxSteps) {
+          forcedEnd = { kind: 'partial', detail: `Max steps (${maxSteps}) reached before verification completed` }
+          break outer
+        }
         continue outer
       }
+      if (!forcedEnd && step >= maxSteps && (toolCallsPresentInLastStep(opts.ledger) || inbox.length > 0)) {
+        forcedEnd = { kind: 'partial', detail: `Max steps (${maxSteps}) reached` }
+      }
+      completedNaturally = true
       break outer
+    }
+
+    if (!completedNaturally && !forcedEnd) {
+      forcedEnd = { kind: 'partial', detail: `Max steps (${maxSteps}) reached` }
     }
 
     const reason: TurnEndReason =

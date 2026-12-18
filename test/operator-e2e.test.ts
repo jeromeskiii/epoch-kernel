@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { asEpochId, asSessionId } from '../src/types.ts'
-import { SessionLedger } from '../src/ledger/session-log.ts'
+import { SessionLedger, verifyHashChain } from '../src/ledger/session-log.ts'
 
 const CLI_ARTIFACT = resolve('lib/cli/main.js')
 
@@ -63,6 +63,22 @@ test('Artifact plane CLI: --dump-config, replay --json NDJSON, --verify-ledger, 
     ) as { schemaVersion: string; sessionId: string }
     assert.equal(rolloutJson.schemaVersion, 'epoch-rollout/v1')
     assert.equal(rolloutJson.sessionId, 'session-cli-1')
+
+    // 4. replay --ledger persists hash-chained log & enforces 32 KiB NDJSON cap on multibyte final output
+    const fixtureFile = join(dir, 'big-fixture.json')
+    const replayLedgerFile = join(dir, 'replay.v1.jsonl')
+    writeFileSync(fixtureFile, JSON.stringify([{ text: '🔥'.repeat(12_000) }]), 'utf8')
+    const bigRaw = execFileSync(
+      'node',
+      [CLI_ARTIFACT, '--profile', 'replay', '--json', '--fixture', fixtureFile, '--ledger', replayLedgerFile, 'big'],
+      { encoding: 'utf8' },
+    ).trim()
+    for (const line of bigRaw.split('\n')) {
+      assert.ok(Buffer.byteLength(line, 'utf8') <= 32768, 'NDJSON line exceeded 32 KiB cap')
+    }
+    const persisted = SessionLedger.openReadOnly(replayLedgerFile)
+    assert.equal(verifyHashChain(persisted.events()).valid, true)
+    assert.ok(persisted.length >= 4)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

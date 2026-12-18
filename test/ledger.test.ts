@@ -106,10 +106,16 @@ test('deriveRollout: projects hash-chained epoch into RL trajectory with attesta
     },
   })
 
-  const rollout = deriveRollout(ledger.events())
+  const rollout = deriveRollout(ledger.events(), { deniedPatterns: ['.env'] })
   assert.equal(rollout.schemaVersion, 'epoch-rollout/v1')
   assert.equal(rollout.terminalVerdict, 'SUPPORTED')
   assert.equal(rollout.steps.length, 1)
   assert.deepEqual(rollout.steps[0]!.warrantMask.allowedTools, ['read_file', 'edit_file'])
+  assert.deepEqual(rollout.steps[0]!.warrantMask.deniedPatterns, ['.env'])
   assert.equal(rollout.totalReward, 0.75) // +1.0 supported - 0.25 policy DENY penalty
+
+  // Post-attestation mutation invalidates SUPPORTED terminal verdict (Invariant I1)
+  ledger.append('epoch/mutated', { lastMutationSeq: 99, toolName: 'edit_file' })
+  const staleRollout = deriveRollout(ledger.events())
+  assert.equal(staleRollout.terminalVerdict, 'INSUFFICIENT')
 })
