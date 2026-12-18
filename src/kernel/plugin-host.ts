@@ -19,6 +19,7 @@ export interface ResolvedProfileConfig {
   providerTarget: string
   isSimulated: boolean
   sandboxMode: 'seatbelt' | 'worktree-only'
+  sandboxProvider: 'seatbelt' | 'microvm'
   requireSandbox: boolean
   plugins: PluginEntry[]
 }
@@ -90,6 +91,9 @@ export function resolveProfile(
   const envMode = env['EPOCH_SANDBOX_MODE'] ?? env['JOAT_SANDBOX_MODE']
   const sandboxMode: 'seatbelt' | 'worktree-only' =
     envMode === 'worktree-only' ? 'worktree-only' : 'seatbelt'
+  // Pluggable provider selection (v0.4). Unavailable providers fail closed at startup (I6).
+  const sandboxProvider: 'seatbelt' | 'microvm' =
+    env['EPOCH_SANDBOX_PROVIDER'] === 'microvm' ? 'microvm' : 'seatbelt'
   const requireSandbox =
     (env['EPOCH_REQUIRE_SANDBOX'] ?? env['JOAT_REQUIRE_SANDBOX'] ?? '1') !== '0'
 
@@ -98,6 +102,7 @@ export function resolveProfile(
     providerTarget,
     isSimulated,
     sandboxMode,
+    sandboxProvider,
     requireSandbox,
     plugins: active,
   }

@@ -70,12 +70,26 @@ node lib/cli/main.js verify --fast        # --full adds tsc --noEmit; --release 
 
 A gated transaction (e.g. `uninstall`, which deletes files) prints `BLOCKED_AWAITING_APPROVAL` with the bound `operation_hash`; approve it with `epoch --approve <txId>` and rerun the same command. Any change to the module, plan, or baseline commit invalidates the approval.
 
+## Tool Firewall & Sandbox Lifecycle (v0.4)
+
+Hookable agents (the native `agent-loop` and MCP-style gateways) route every tool call through the synchronous `ToolFirewall`: Tool Request → Hard Policy → Decision → Bound Approval → Execute → Ledger Audit. `DENY` calls are final and never approvable; `GATE` calls require a content-bound, single-use approval.
+
+```bash
+# Approve one gated tool call, bound to tool name + canonical JSON args (single-use, expiring)
+node lib/cli/main.js firewall preapprove shell '{"command":"curl https://example.com"}'
+```
+
+- **Ledger audit:** policy/decision and approval/granted events are appended for every mediated call.
+- **Pluggable sandbox providers:** `EPOCH_SANDBOX_PROVIDER=seatbelt` (default) resolves; unavailable providers (e.g. `microvm`) fail closed at startup instead of falling back (I6).
+- **Sandbox lifecycle:** `pause()`/`resume()` gate `exec`, `fork()` clones a sandbox with its working-tree state for isolated Witness judging, `snapshot(label)` pins the tree under `refs/epoch/snapshots/<id>`.
+- **CI gates (`test/ci-static.test.ts`):** single-entrypoint check, event `@mode` dispatch contracts, committed architecture validity, deterministic performance budgets.
+
 ## Layout
 
 - `src/kernel/` — Cordis-style IoC `Context` (`provide`, `inject`, `effect`, 5 dispatch modes + `waterfallAsync`) & profile resolver.
 - `src/ledger/` — Append-only hash-chained `SessionLedger`, `deriveMessages()`, and `deriveRollout()`.
 - `src/authority/` — Git repo root + lexical/`realpath` confinement, Hard Policy Engine (`.suit/policy.yaml`), `DeterministicDecisionProvider`, and `operation_hash` bound approvals.
-- `src/runtime/` — Fail-closed Seatbelt + Git worktree sandbox, Mission Engine (preflight, completion lock, apply lock + stale-PID recovery + drift check), `TieredContextProvider` (`PIN/KEEP/COMPRESS/DISCARD`), Semantic Verifier, `EpochWitness`, and `verification-gate`.
+- `src/runtime/` — Fail-closed Seatbelt + Git worktree sandbox (pause/resume/fork/snapshot lifecycle), Mission Engine (preflight, completion lock, apply lock + stale-PID recovery + drift check), `TieredContextProvider` (`PIN/KEEP/COMPRESS/DISCARD`), Semantic Verifier, `EpochWitness`, `verification-gate`, and the synchronous `ToolFirewall` (v0.4).
 - `src/adapters/` — `LlmReplayAdapter`, deterministic `agent-loop`, and live `CodexCliAgentAdapter`.
 - `src/install/` — v0.3 Installation Core: manifest parser + symbol-verified classifier, `.suit/architecture.yaml`, `.suit/registry.json` + registry-driven dynamic loading, read-only planner, transactional install/update/uninstall (`.suit/sandbox/tx-<id>`), lean cache (`.suit/cache/`).
 - `src/cli/main.ts` — Single operator launcher (`epoch`); `src/cli/install-commands.ts` — v0.3 subcommands.

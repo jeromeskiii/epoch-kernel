@@ -20,10 +20,10 @@ import { sha256Hex } from '../ledger/canonical.ts'
 import { SessionLedger, verifyHashChain } from '../ledger/session-log.ts'
 import { deriveRollout, type EpochRolloutRecord } from '../ledger/rollout.ts'
 import { getWorkspacePaths, resolveRepoRoot } from '../authority/workspace.ts'
-import { HardPolicyEngine } from '../authority/policy.ts'
+import { HardPolicyEngine, extractPolicyCandidates } from '../authority/policy.ts'
 import { createDecisionPlugin, DeterministicDecisionProvider } from '../authority/decision.ts'
 import { createContextProviderPlugin } from '../runtime/context-filter.ts'
-import { SeatbeltWorktreeSandboxProvider } from '../runtime/sandbox.ts'
+import { resolveSandboxProvider, SeatbeltWorktreeSandboxProvider } from '../runtime/sandbox.ts'
 import { MissionEngine } from '../runtime/mission.ts'
 import { EpochWitness, SemanticVerifier } from '../runtime/verifier.ts'
 import { createVerificationGatePlugin } from '../runtime/verification-gate.ts'
@@ -31,6 +31,8 @@ import { InMemoryToolRegistry, runAgentTurn } from '../adapters/agent-loop.ts'
 import { LlmReplayAdapter, type ReplayTurnFixture } from '../adapters/llm-replay.ts'
 import { CodexCliAgentAdapter } from '../adapters/codex-cli.ts'
 import { runInstallCli } from './install-commands.ts'
+import { runFirewallCli } from './firewall-commands.ts'
+import { createToolFirewallPlugin } from '../runtime/tool-firewall.ts'
 import { ApprovalStore } from '../authority/approvals.ts'
 import { loadTransactionManifest } from '../install/transaction.ts'
 
@@ -95,6 +97,7 @@ function printHelp(): void {
       '  epoch registry | status | doctor',
       '  epoch cache [status|rebuild]',
       '  epoch verify [--fast|--full|--release]',
+      '  epoch firewall preapprove <toolName> [argsJson]',
       '  epoch --approve <missionId|txId> [--operation-hash <sha256>]',
       '  epoch --apply <missionId> [--message "<commit message>"]',
       '  epoch --rollback <missionId>',
@@ -126,21 +129,23 @@ function mountPolicyPlugin(ctx: Context, policy: HardPolicyEngine, boundaryRoot:
   ctx.provide('policy', policy)
   ctx.on('tools/pre-execute', async (req: unknown, next: unknown) => {
     const r = req as { name: string; args: Record<string, unknown> }
-    const candidates: string[] = []
-    for (const key of ['path', 'file', 'filePath', 'target']) {
-      if (typeof r.args[key] === 'string') candidates.push(r.args[key] as string)
-    }
-    if (candidates.length > 0) {
+    const candidates = extractPolicyCandidates(r.args)
+    if (candidates.paths.length > 0) {
       const op = r.name.includes('delete') || r.name.includes('remove')
         ? 'delete'
         : r.name.includes('write') || r.name.includes('edit')
           ? 'write'
           : 'read'
-      const ev = policy.evaluateFileOperation({ operation: op, paths: candidates, cwd: boundaryRoot, boundaryRoot })
+      const ev = policy.evaluateFileOperation({
+        operation: op,
+        paths: candidates.paths,
+        cwd: boundaryRoot,
+        boundaryRoot,
+      })
       if (ev.action === 'DENY') return { allowed: false, reason: ev.reason, req: r }
     }
-    if (typeof r.args['command'] === 'string') {
-      const ev = policy.evaluateCommand({ rawCommand: r.args['command'] as string, cwd: boundaryRoot, boundaryRoot })
+    if (candidates.command !== undefined) {
+      const ev = policy.evaluateCommand({ rawCommand: candidates.command, cwd: boundaryRoot, boundaryRoot })
       if (ev.action === 'DENY') return { allowed: false, reason: ev.reason, req: r }
     }
     return (next as (req: unknown) => Promise<unknown>)(r)
@@ -226,6 +231,11 @@ async function main(): Promise<void> {
 
   // v0.3 installation-core commands (`plan/install/update/uninstall/manifest/registry/status/doctor/cache/verify`)
   if (await runInstallCli(positionals, values, process.cwd())) {
+    return
+  }
+
+  // v0.4 tool-firewall operator commands (`firewall preapprove <tool> <argsJson>`)
+  if (await runFirewallCli(positionals, values, process.cwd())) {
     return
   }
 
@@ -356,8 +366,19 @@ async function main(): Promise<void> {
       requireLiveCheckAfterEdits: Boolean(gateCfg['requireLiveCheckAfterEdits'] ?? true),
       maxGateRetries: Number(gateCfg['maxGateRetries'] ?? 3),
     })
-    mountPolicyPlugin(ctx, new HardPolicyEngine(), process.cwd())
-    ctx.mount(createDecisionPlugin(), {})
+    let replayApprovals: ApprovalStore | undefined
+    try {
+      replayApprovals = new ApprovalStore(getWorkspacePaths(resolveRepoRoot(process.cwd())).approvalsDir)
+    } catch {
+      replayApprovals = undefined
+    }
+    ctx.mount(createToolFirewallPlugin(), {
+      policy: new HardPolicyEngine(),
+      decisionProvider: new DeterministicDecisionProvider(),
+      approvals: replayApprovals,
+      ledger,
+      boundaryRoot: process.cwd(),
+    })
     ctx.mount(createContextProviderPlugin(), {})
     const tools = new InMemoryToolRegistry()
 
@@ -428,7 +449,7 @@ async function main(): Promise<void> {
   const ws = getWorkspacePaths(repoRoot)
   const policy = new HardPolicyEngine({ policyFile: ws.policyFile })
   const decisionProvider = new DeterministicDecisionProvider()
-  const sandboxProvider = new SeatbeltWorktreeSandboxProvider()
+  const sandboxProvider = resolveSandboxProvider(resolved.sandboxProvider)
   const missionEngine = new MissionEngine({
     repoRoot,
     policy,

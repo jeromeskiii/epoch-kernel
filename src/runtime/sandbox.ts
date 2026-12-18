@@ -2,19 +2,64 @@
 // Invariant I6: A git worktree protects the checkout, not the host. Missing OS sandbox fails closed.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
+  asSnapshotId,
   SandboxError,
   type MissionId,
   type SandboxExecResult,
   type SandboxHandle,
   type SandboxProvider,
+  type SnapshotId,
 } from '../types.ts'
 import { getWorkspacePaths } from '../authority/workspace.ts'
 
 export const SEATBELT_BIN = '/usr/bin/sandbox-exec'
+
+/**
+ * Pluggable SandboxProvider resolution (v0.4): only providers actually available in this build
+ * resolve; anything else fails closed (Invariant I6: never silently fall back).
+ */
+export function resolveSandboxProvider(provider: string): SandboxProvider {
+  if (provider === 'seatbelt') return new SeatbeltWorktreeSandboxProvider()
+  throw new SandboxError(
+    'SANDBOX_PROVIDER_UNAVAILABLE',
+    `SandboxProvider '${provider}' is not available in this build; refusing silent fallback (I6)`,
+  )
+}
+
+interface WorktreePorcelainEntry {
+  x: string
+  y: string
+  path: string
+  origPath?: string
+}
+
+function listWorktreeChanges(worktreePath: string): WorktreePorcelainEntry[] {
+  const raw = execFileSync('git', ['status', '--porcelain=v1', '-uall', '-z'], {
+    cwd: worktreePath,
+    encoding: 'utf8',
+  })
+  const tokens = raw.split('\0')
+  const entries: WorktreePorcelainEntry[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (!tok) continue
+    const x = tok[0] ?? ' '
+    const y = tok[1] ?? ' '
+    const path = tok.slice(3)
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+      entries.push({ x, y, path, origPath: tokens[i + 1] })
+      i += 1
+    } else {
+      entries.push({ x, y, path })
+    }
+  }
+  return entries
+}
 
 function escapeSbpl(p: string): string {
   return p.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
@@ -149,6 +194,8 @@ export function runWithProcessGroupTimeout(
 export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
   readonly id = 'sandbox-seatbelt'
   private readonly metaByHandle = new Map<string, { repoRoot: string; gitAdminDir: string; privateTmpDir: string }>()
+  private readonly pausedHandles = new Set<string>()
+  private readonly snapshots = new Map<string, { worktreePath: string; commit: string; label: string }>()
 
   async create(spec: {
     repoRoot: string
@@ -228,6 +275,9 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
     if (!existsSync(handle.worktreePath)) {
       throw new SandboxError('WORKTREE_MISSING', `Sandbox worktree missing at ${handle.worktreePath}`)
     }
+    if (this.pausedHandles.has(handle.id)) {
+      throw new SandboxError('SANDBOX_PAUSED', `Sandbox '${handle.id}' is paused; call resume() before exec`)
+    }
     if (argv.length === 0) {
       throw new SandboxError('EMPTY_ARGV', 'Cannot execute empty argv in sandbox')
     }
@@ -272,7 +322,101 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
     })
   }
 
+  /**
+   * Worktree sandboxes hold no live VM/process to suspend; pause is control-plane only and makes
+   * `exec` reject until `resume` (docs: SPEC §6.3 — no-op-or-guard semantics on seatbelt).
+   */
+  async pause(handle: SandboxHandle): Promise<void> {
+    this.pausedHandles.add(handle.id)
+  }
+
+  async resume(handle: SandboxHandle): Promise<void> {
+    this.pausedHandles.delete(handle.id)
+  }
+
+  /**
+   * Side-effect-free clone of the sandbox (working-tree state included) for isolated Witness judging.
+   * The fork is an independent detached worktree; mutating it never touches the source sandbox.
+   */
+  async fork(handle: SandboxHandle): Promise<SandboxHandle> {
+    if (!existsSync(handle.worktreePath)) {
+      throw new SandboxError('WORKTREE_MISSING', `Sandbox worktree missing at ${handle.worktreePath}`)
+    }
+    const meta = this.metaByHandle.get(handle.id)
+    const sandboxRoot = dirname(handle.worktreePath)
+    const repoRoot = meta?.repoRoot ?? dirname(dirname(sandboxRoot))
+    const forkId = `fork-${handle.id}-${randomUUID().slice(0, 8)}`
+    const forkPath = join(sandboxRoot, forkId)
+    if (existsSync(forkPath)) {
+      throw new SandboxError('WORKTREE_EXISTS', `Fork worktree already exists at ${forkPath}`)
+    }
+    execFileSync('git', ['worktree', 'add', '--detach', forkPath, handle.baselineCommit], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const srcWt = handle.worktreePath
+    for (const entry of listWorktreeChanges(srcWt)) {
+      const dstAbs = join(forkPath, entry.path)
+      if (entry.origPath) {
+        const removed = join(forkPath, entry.origPath)
+        if (existsSync(removed)) rmSync(removed)
+      }
+      if (entry.x === 'D' || entry.y === 'D') {
+        if (existsSync(dstAbs)) rmSync(dstAbs)
+        continue
+      }
+      const srcAbs = join(srcWt, entry.path)
+      if (!existsSync(srcAbs)) continue
+      mkdirSync(dirname(dstAbs), { recursive: true })
+      writeFileSync(dstAbs, readFileSync(srcAbs))
+    }
+    const realFork = realpathSync(forkPath)
+    const gitAdminDir = execFileSync('git', ['rev-parse', '--git-dir'], {
+      cwd: realFork,
+      encoding: 'utf8',
+    }).trim()
+    const absGitAdmin = gitAdminDir.startsWith('/') ? gitAdminDir : join(realFork, gitAdminDir)
+    const privateTmpDir = join(sandboxRoot, `tmp-${forkId}`)
+    mkdirSync(privateTmpDir, { recursive: true })
+    const realTmp = realpathSync(privateTmpDir)
+    this.metaByHandle.set(forkId, { repoRoot, gitAdminDir: absGitAdmin, privateTmpDir: realTmp })
+    return {
+      id: forkId,
+      mode: handle.mode,
+      worktreePath: realFork,
+      privateTmpDir: realTmp,
+      branchName: `epoch/${forkId}`,
+      baselineCommit: handle.baselineCommit,
+    }
+  }
+
+  /** Captures the sandbox working tree as a git tree/commit pinned under refs/epoch/snapshots/<id>. */
+  async snapshot(handle: SandboxHandle, label: string): Promise<SnapshotId> {
+    if (!existsSync(handle.worktreePath)) {
+      throw new SandboxError('WORKTREE_MISSING', `Sandbox worktree missing at ${handle.worktreePath}`)
+    }
+    const wt = handle.worktreePath
+    execFileSync('git', ['add', '-A'], { cwd: wt, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    const tree = execFileSync('git', ['write-tree'], { cwd: wt, encoding: 'utf8' }).trim()
+    const commit = execFileSync(
+      'git',
+      ['commit-tree', tree, '-p', handle.baselineCommit, '-m', `epoch snapshot ${label}`],
+      { cwd: wt, encoding: 'utf8' },
+    ).trim()
+    const slug = label.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'snap'
+    const id = `snap-${slug}-${commit.slice(0, 12)}`
+    execFileSync('git', ['update-ref', `refs/epoch/snapshots/${id}`, commit], {
+      cwd: wt,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    this.snapshots.set(id, { worktreePath: wt, commit, label })
+    return asSnapshotId(id)
+  }
+
   async destroy(handle: SandboxHandle): Promise<void> {
+    this.pausedHandles.delete(handle.id)
     const meta = this.metaByHandle.get(handle.id)
     let mainRoot = meta?.repoRoot
     if (!mainRoot && existsSync(handle.worktreePath)) {

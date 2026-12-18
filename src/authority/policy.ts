@@ -494,6 +494,23 @@ function looksLikePathArg(arg: string, lockfiles: ReadonlySet<string>): boolean 
   )
 }
 
+export interface ToolPolicyCandidates {
+  paths: string[]
+  command?: string
+  argv?: string[]
+}
+
+/** Extracts policy-relevant path/command candidates from raw tool arguments (shared by firewall + CLI). */
+export function extractPolicyCandidates(args: Record<string, unknown>): ToolPolicyCandidates {
+  const paths: string[] = []
+  for (const key of ['path', 'file', 'filePath', 'target']) {
+    if (typeof args[key] === 'string') paths.push(args[key] as string)
+  }
+  const command = typeof args['command'] === 'string' ? (args['command'] as string) : undefined
+  const argv = Array.isArray(args['argv']) ? (args['argv'] as unknown[]).map(String) : undefined
+  return { paths, command, argv }
+}
+
 export class HardPolicyEngine {
   readonly maxUnapprovedLines: number
   readonly lockfileNames: ReadonlySet<string>
