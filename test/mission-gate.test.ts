@@ -8,7 +8,7 @@ import { asEpochId, asMissionId, asSessionId, asToolCallId } from '../src/types.
 import { Context } from '../src/kernel/context.ts'
 import { SessionLedger } from '../src/ledger/session-log.ts'
 import { HardPolicyEngine } from '../src/authority/policy.ts'
-import { SeatbeltWorktreeSandboxProvider } from '../src/runtime/sandbox.ts'
+import { SeatbeltWorktreeSandboxProvider, SEATBELT_BIN } from '../src/runtime/sandbox.ts'
 import { MissionEngine } from '../src/runtime/mission.ts'
 import { createCanaryFixture, EpochWitness, SemanticVerifier } from '../src/runtime/verifier.ts'
 import { createVerificationGatePlugin, type VerificationGateService } from '../src/runtime/verification-gate.ts'
@@ -27,7 +27,9 @@ function createTempGitRepo(): string {
   return dir
 }
 
-test('Sandbox: Seatbelt fails closed if required and confines writes strictly to mission worktree', async () => {
+const seatbeltAvailable = process.platform === 'darwin' && existsSync(SEATBELT_BIN)
+
+test('Sandbox: required OS confinement fails closed; Seatbelt confines writes strictly on macOS', async () => {
   const repo = createTempGitRepo()
   const outsideTarget = join(tmpdir(), `epoch-escape-test-${Date.now()}.txt`)
   const provider = new SeatbeltWorktreeSandboxProvider()
@@ -44,29 +46,43 @@ test('Sandbox: Seatbelt fails closed if required and confines writes strictly to
       /refusing silent fallback/i,
     )
 
-    // Real macOS Seatbelt confinement
-    const handle = await provider.create({
-      repoRoot: repo,
-      missionId: asMissionId('seatbelt1'),
-      requireOsSandbox: true,
-      mode: 'seatbelt',
-    })
-    try {
-      // Writing INSIDE worktree succeeds
-      const ok = await provider.exec(handle, ['/bin/sh', '-c', 'echo ok > inside.txt'], { timeoutMs: 10_000 })
-      assert.equal(ok.exitCode, 0)
-      assert.equal(readFileSync(join(handle.worktreePath, 'inside.txt'), 'utf8').trim(), 'ok')
+    if (seatbeltAvailable) {
+      // Real macOS Seatbelt confinement
+      const handle = await provider.create({
+        repoRoot: repo,
+        missionId: asMissionId('seatbelt1'),
+        requireOsSandbox: true,
+        mode: 'seatbelt',
+      })
+      try {
+        // Writing INSIDE worktree succeeds
+        const ok = await provider.exec(handle, ['/bin/sh', '-c', 'echo ok > inside.txt'], { timeoutMs: 10_000 })
+        assert.equal(ok.exitCode, 0)
+        assert.equal(readFileSync(join(handle.worktreePath, 'inside.txt'), 'utf8').trim(), 'ok')
 
-      // Writing OUTSIDE worktree (in main repo checkout) is blocked by Seatbelt
-      const blocked = await provider.exec(
-        handle,
-        ['/bin/sh', '-c', `echo pwn > "${join(repo, 'pwned.txt')}"`],
-        { timeoutMs: 10_000 },
+        // Writing OUTSIDE worktree (in main repo checkout) is blocked by Seatbelt
+        const blocked = await provider.exec(
+          handle,
+          ['/bin/sh', '-c', `echo pwn > "${join(repo, 'pwned.txt')}"`],
+          { timeoutMs: 10_000 },
+        )
+        assert.notEqual(blocked.exitCode, 0)
+        assert.equal(existsSync(join(repo, 'pwned.txt')), false)
+      } finally {
+        await provider.destroy(handle)
+      }
+    } else {
+      // Off macOS: required OS confinement must fail closed instead of falling back (I6)
+      await assert.rejects(
+        () =>
+          provider.create({
+            repoRoot: repo,
+            missionId: asMissionId('seatbelt1'),
+            requireOsSandbox: true,
+            mode: 'seatbelt',
+          }),
+        /SEATBELT_UNAVAILABLE|unavailable/i,
       )
-      assert.notEqual(blocked.exitCode, 0)
-      assert.equal(existsSync(join(repo, 'pwned.txt')), false)
-    } finally {
-      await provider.destroy(handle)
     }
   } finally {
     rmSync(outsideTarget, { force: true })
@@ -85,6 +101,10 @@ test('MissionEngine: preflight dirty isolation, DENY rollback, GATE bound approv
       policy: new HardPolicyEngine(),
       sandboxProvider: new SeatbeltWorktreeSandboxProvider(),
     })
+
+    const sandboxOpts = seatbeltAvailable
+      ? ({ requireOsSandbox: true, sandboxMode: 'seatbelt' } as const)
+      : ({ requireOsSandbox: false, sandboxMode: 'worktree-only' } as const)
 
     const supportedVerifier = {
       status: 'SUPPORTED' as const,
@@ -107,7 +127,7 @@ test('MissionEngine: preflight dirty isolation, DENY rollback, GATE bound approv
 
     // 1. DENY path (.env) in sandbox -> FAILED + ROLLED_BACK + worktree discarded
     const mDeny = engine.create('touch secret')
-    await engine.start(mDeny, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
+    await engine.start(mDeny, sandboxOpts)
     writeFileSync(join(mDeny.sandbox!.worktreePath, '.env'), 'API_KEY=bad\n', 'utf8')
     const denyRes = await engine.verifyAndApply(mDeny, {
       verifier: supportedVerifier,
@@ -120,7 +140,7 @@ test('MissionEngine: preflight dirty isolation, DENY rollback, GATE bound approv
 
     // 1b. Untracked secret inside a new subdirectory (sub/.env) must be enumerated and DENIED (-uall)
     const mSubDeny = engine.create('touch nested secret')
-    await engine.start(mSubDeny, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
+    await engine.start(mSubDeny, sandboxOpts)
     mkdirSync(join(mSubDeny.sandbox!.worktreePath, 'nested'), { recursive: true })
     writeFileSync(join(mSubDeny.sandbox!.worktreePath, 'nested', '.env'), 'SECRET=1\n', 'utf8')
     const subDenyRes = await engine.verifyAndApply(mSubDeny, {
@@ -134,7 +154,7 @@ test('MissionEngine: preflight dirty isolation, DENY rollback, GATE bound approv
 
     // 2. GATE path (package-lock.json) -> BLOCKED until operation_hash approval granted -> COMPLETED atomic commit
     const mGate = engine.create('update lockfile')
-    await engine.start(mGate, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
+    await engine.start(mGate, sandboxOpts)
     writeFileSync(join(mGate.sandbox!.worktreePath, 'package-lock.json'), '{"lockfileVersion":3,"updated":true}\n', 'utf8')
     const blockedRes = await engine.verifyAndApply(mGate, {
       verifier: supportedVerifier,
@@ -158,7 +178,7 @@ test('MissionEngine: preflight dirty isolation, DENY rollback, GATE bound approv
 
     // 3. Drift collision preserves worktree when HEAD moves before apply
     const mDrift = engine.create('edit app')
-    await engine.start(mDrift, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
+    await engine.start(mDrift, sandboxOpts)
     writeFileSync(join(mDrift.sandbox!.worktreePath, 'app.txt'), 'v2-from-sandbox\n', 'utf8')
     // Move HEAD in main repo
     writeFileSync(join(repo, 'other.txt'), 'concurrent\n', 'utf8')

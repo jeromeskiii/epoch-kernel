@@ -11,12 +11,13 @@ import { HardPolicyEngine } from '../src/authority/policy.ts'
 import { DeterministicDecisionProvider } from '../src/authority/decision.ts'
 import { ApprovalStore } from '../src/authority/approvals.ts'
 import { createToolFirewallPlugin, toolCallOperationHash } from '../src/runtime/tool-firewall.ts'
-import { resolveSandboxProvider, SeatbeltWorktreeSandboxProvider } from '../src/runtime/sandbox.ts'
+import { resolveSandboxProvider, SEATBELT_BIN, SeatbeltWorktreeSandboxProvider } from '../src/runtime/sandbox.ts'
 import { InMemoryToolRegistry, runAgentTurn } from '../src/adapters/agent-loop.ts'
 import { LlmReplayAdapter } from '../src/adapters/llm-replay.ts'
 import type { SessionEventMap } from '../src/types.ts'
 
 const CLI_ARTIFACT = resolve('lib/cli/main.js')
+const seatbeltAvailable = process.platform === 'darwin' && existsSync(SEATBELT_BIN)
 
 function writeRepoFile(root: string, rel: string, content: string): void {
   const abs = join(root, rel)
@@ -181,8 +182,8 @@ test('v0.4 sandbox lifecycle: fork isolation, snapshot ref, pause gate, and fail
     const handle = await provider.create({
       repoRoot: repo,
       missionId: asMissionId('m-life'),
-      requireOsSandbox: true,
-      mode: 'seatbelt',
+      requireOsSandbox: seatbeltAvailable,
+      mode: seatbeltAvailable ? 'seatbelt' : 'worktree-only',
     })
 
     // Seed working-tree state: modified tracked file, deleted tracked file, new untracked file.

@@ -209,10 +209,15 @@ export async function runInstallCli(
   if (first === 'doctor') {
     const repoRoot = resolveRepoRoot(cwd)
     const checks = await fastChecks(repoRoot)
+    // Platform-aware: Seatbelt is macOS-only. Off macOS the check passes with an
+    // explanatory detail; missions that require OS confinement still fail closed (I6).
     checks.push({
       id: 'seatbelt',
-      ok: process.platform === 'darwin' && existsSync(SEATBELT_BIN),
-      detail: SEATBELT_BIN,
+      ok: process.platform === 'darwin' ? existsSync(SEATBELT_BIN) : true,
+      detail:
+        process.platform === 'darwin'
+          ? SEATBELT_BIN
+          : `not applicable on ${process.platform} (Seatbelt is macOS-only; required OS confinement fails closed)`,
     })
     try {
       const v = execFileSync('codex', ['--version'], {
