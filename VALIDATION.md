@@ -135,6 +135,11 @@ On December 18, 2026, against `a08939f`:
 - Two live headless nonce runs (A/B): both exited 0 within 60s, with exactly one final record each, `isSimulated: false`, `reason.kind: completed`, `exitCode: 0`, and exact nonce match. Each final session ID matched its ledger `session/open`; the logged `assistant/message` matched the nonce. Both ledgers had 12 events with independently recomputed contiguous hash chains. The session IDs differed and neither nonce appeared in the other run's stdout or ledger. A verifier tested with a wrong nonce, a broken chain, and a duplicate final rejected all three.
 - Earlier validation against ancestor `91cfe9a`: `npm run typecheck`, `node lib/cli/main.js doctor` (seven checks), and `node lib/cli/main.js verify --full` passed. Those checks were not repeated for this `a08939f` run.
 
+Re-validated on December 19, 2026, against `f256016` (its only change since `a08939f` is this file; code and §3 procedure unchanged):
+
+- `npm run build:artifacts`, `npm run build:check`, and `npm test` (36/36) passed.
+- Both live headless nonce runs (A/B) exited 0 within 60s with 3 stdout records and 12 hash-chained ledger events each. The §3 strict parser passed both runs (exact nonce match, `isSimulated: false`, single `session/open`/`assistant/message`, contiguous chain from `GENESIS`, distinct session IDs, symmetric cross-run nonce isolation, empty stderr); a wrong-nonce negative control was rejected (exit 1).
+
 The live runs check the operator path, **not** interception of individual Codex tool calls. Temporary evidence under `/tmp` is ephemeral, not a permanent artifact.
 
 ## 5. Remaining risks, deferred work, and assumptions
