@@ -125,6 +125,8 @@ node "$VDIR/parse-run.mjs" "$VDIR/runB" "$(< "$VDIR/runB/expected_nonce.txt")" \
 
 The live command requires macOS Seatbelt, an available configured Codex CLI, Git, Node 24+, and a timeout utility at the shown path. It can create ignored mission state in the repository; the explicit ledger and captured output go to the temporary directory. Inspect logs before sharing them; do not assume they contain no sensitive data.
 
+CI (`.github/workflows/ci.yml`) runs `npm run build:artifacts`, `npm run build:check`, and `npm run test:source` on a `macos-latest` runner with pinned Node, tsc, and Codex CLI versions (the workflow `env:` block is the single source of truth). The runner is macOS because the v0.3 suite asserts `epoch doctor` `ok: true`, which requires Seatbelt (`/usr/bin/sandbox-exec`) and a `codex` binary on `PATH`.
+
 
 ## 4. Validation results
 
