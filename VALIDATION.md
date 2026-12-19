@@ -140,6 +140,8 @@ Re-validated on December 19, 2026, against `f256016` (its only change since `a08
 - `npm run build:artifacts`, `npm run build:check`, and `npm test` (36/36) passed.
 - Both live headless nonce runs (A/B) exited 0 within 60s with 3 stdout records and 12 hash-chained ledger events each. The §3 strict parser passed both runs (exact nonce match, `isSimulated: false`, single `session/open`/`assistant/message`, contiguous chain from `GENESIS`, distinct session IDs, symmetric cross-run nonce isolation, empty stderr); a wrong-nonce negative control was rejected (exit 1).
 
+Note (2026-12-19): PR #1 was merged with GitHub's rebase-merge, which re-issued the pre-merge commits under a new committer identity — `f256016` → `5239246` and `f28a27d` → `c36aa2e` (identical trees `e311726` and `2fff774`). Citations above name the pre-merge commits that were actually tested; both remain resolvable on the remote through PR #1's head ref (`refs/pull/1/head`).
+
 The live runs check the operator path, **not** interception of individual Codex tool calls. Temporary evidence under `/tmp` is ephemeral, not a permanent artifact.
 
 ## 5. Remaining risks, deferred work, and assumptions
