@@ -445,9 +445,15 @@ test('v0.3 registry-driven loading + doctor/status/registry/verify --fast', () =
     const doctorRes = runCli(repo, ['doctor'])
     assert.equal(doctorRes.status, 0, doctorRes.stdout + doctorRes.stderr)
     assert.equal(doctorRes.json!['ok'], true)
-    const loadCheck = (doctorRes.json!['checks'] as Array<{ id: string; ok: boolean; detail: string }>).find(
-      (c) => c.id === 'registry_modules_load',
-    )
+    const checks = doctorRes.json!['checks'] as Array<{ id: string; ok: boolean; detail: string }>
+    const seatbeltCheck = checks.find((c) => c.id === 'seatbelt')
+    assert.equal(seatbeltCheck?.ok, true)
+    if (process.platform === 'darwin') {
+      assert.equal(seatbeltCheck!.detail, '/usr/bin/sandbox-exec')
+    } else {
+      assert.match(seatbeltCheck!.detail, /not applicable/)
+    }
+    const loadCheck = checks.find((c) => c.id === 'registry_modules_load')
     assert.equal(loadCheck?.ok, true)
     assert.match(loadCheck!.detail, /1 module\(s\) loaded and seam-conformant/)
 

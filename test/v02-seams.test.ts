@@ -15,7 +15,7 @@ import { SessionLedger } from '../src/ledger/session-log.ts'
 import { HardPolicyEngine } from '../src/authority/policy.ts'
 import { createDecisionPlugin, DeterministicDecisionProvider } from '../src/authority/decision.ts'
 import { createContextProviderPlugin, TieredContextProvider } from '../src/runtime/context-filter.ts'
-import { SeatbeltWorktreeSandboxProvider } from '../src/runtime/sandbox.ts'
+import { SeatbeltWorktreeSandboxProvider, SEATBELT_BIN } from '../src/runtime/sandbox.ts'
 import { MissionEngine } from '../src/runtime/mission.ts'
 import { InMemoryToolRegistry, runAgentTurn } from '../src/adapters/agent-loop.ts'
 import { LlmReplayAdapter } from '../src/adapters/llm-replay.ts'
@@ -32,6 +32,8 @@ function createTempGitRepo(): string {
   execFileSync('git', ['commit', '-m', 'init'], { cwd: dir })
   return dir
 }
+
+const seatbeltAvailable = process.platform === 'darwin' && existsSync(SEATBELT_BIN)
 
 test('DeterministicDecisionProvider: contextual WARN/GATE rules & tool pre-execute enforcement', async () => {
   const dp = new DeterministicDecisionProvider()
@@ -208,8 +210,11 @@ test('Multi-mission concurrency: DecisionProvider tightening, APPLY_LOCK_HELD, s
     }
 
     // 1. DecisionProvider tightens wide blast radius (3 dirs) from ALLOW -> GATE
+    const sandboxOpts = seatbeltAvailable
+      ? ({ requireOsSandbox: true, sandboxMode: 'seatbelt' } as const)
+      : ({ requireOsSandbox: false, sandboxMode: 'worktree-only' } as const)
     const mWide = engine.create('wide refactor')
-    await engine.start(mWide, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
+    await engine.start(mWide, sandboxOpts)
     for (const dir of ['a', 'b', 'c']) {
       mkdirSync(join(mWide.sandbox!.worktreePath, dir), { recursive: true })
       writeFileSync(join(mWide.sandbox!.worktreePath, dir, 'f.txt'), 'x\n', 'utf8')
@@ -227,8 +232,8 @@ test('Multi-mission concurrency: DecisionProvider tightening, APPLY_LOCK_HELD, s
     // 2. Concurrent missions m1 & m2 in disjoint worktrees
     const m1 = engine.create('mission 1')
     const m2 = engine.create('mission 2')
-    await engine.start(m1, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
-    await engine.start(m2, { requireOsSandbox: true, sandboxMode: 'seatbelt' })
+    await engine.start(m1, sandboxOpts)
+    await engine.start(m2, sandboxOpts)
     assert.notEqual(m1.sandbox!.worktreePath, m2.sandbox!.worktreePath)
 
     writeFileSync(join(m1.sandbox!.worktreePath, 'm1.txt'), 'one\n', 'utf8')
