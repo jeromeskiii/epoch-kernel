@@ -14,16 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Toolchain pins — single source of truth. Bump deliberately here and keep in
-  # sync with the environment recorded in VALIDATION.md §4.
+  # Node pin for setup-node. The build/test toolchain (typescript, @openai/codex)
+  # is pinned in package.json + package-lock.json and installed with `npm ci`.
   NODE_VERSION: '24'
-  TSC_VERSION: '6.0.3'
-  CODEX_VERSION: '0.179.0'
 
 jobs:
   test:
     strategy:
       fail-fast: false
+      # NOTE: matrix values become the check names `test (<os>)`. Changing this
+      # list changes the required check contexts in the `protect-main` ruleset -
+      # update the ruleset in the same PR (see README "CI, protections, and
+      # contributor roles").
       matrix:
         os: [ubuntu-latest, macos-latest]
     # ubuntu-latest exercises the platform-aware paths: `epoch doctor` reports
@@ -37,8 +39,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: Install toolchain (tsc + codex CLI)
-        run: npm install -g "typescript@${TSC_VERSION}" "@openai/codex@${CODEX_VERSION}"
+      - name: Install pinned toolchain (tsc + codex CLI)
+        run: npm ci
+      - name: Put local toolchain on PATH
+        run: echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Print toolchain versions
         run: node --version && tsc --version && codex --version
       - name: Build artifact plane
