@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # The v0.3 suite runs `epoch doctor` and asserts ok:true, which requires
+    # macOS (/usr/bin/sandbox-exec) and a `codex` CLI on PATH, so this job runs
+    # on a macOS runner with both a pinned tsc and the pinned codex CLI.
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Install toolchain (tsc + codex CLI)
+        run: npm install -g typescript@6.0.3 @openai/codex@0.179.0
+      - name: Build artifact plane
+        run: npm run build:artifacts
+      - name: Check CLI artifact
+        run: npm run build:check
+      - name: Run test suites
+        run: npm run test:source
