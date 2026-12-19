@@ -22,10 +22,15 @@ env:
 
 jobs:
   test:
-    # The v0.3 suite runs `epoch doctor` and asserts ok:true, which requires
-    # macOS (/usr/bin/sandbox-exec) and a `codex` CLI on PATH, so this job runs
-    # on a macOS runner with both a pinned tsc and the pinned codex CLI.
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    # ubuntu-latest exercises the platform-aware paths: `epoch doctor` reports
+    # Seatbelt as not applicable, missions run worktree-only, and required OS
+    # confinement fails closed (I6). macos-latest exercises real Seatbelt
+    # confinement (/usr/bin/sandbox-exec).
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
