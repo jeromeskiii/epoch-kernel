@@ -86,6 +86,13 @@ node lib/cli/main.js firewall preapprove shell '{"command":"curl https://example
 
 The live Codex CLI adapter does **not** mediate opaque tool calls individually. No microVM provider is implemented. Installation applies checkout changes sequentially and does not guarantee rollback after an apply failure. See [VALIDATION.md](./VALIDATION.md) for verification results and remaining risks.
 
+## CI, protections, and contributor roles
+
+- **CI (`.github/workflows/ci.yml`)** runs `build:artifacts`, `build:check`, and the test suite on `ubuntu-latest` and `macos-latest`. Node is pinned in the workflow `env:` block; `typescript` and `@openai/codex` are pinned as exact `devDependencies` in `package.json`/`package-lock.json` and installed with `npm ci`. Dependabot proposes weekly updates for both the npm and github-actions ecosystems; bumps land through pull requests that must pass CI.
+- **`main` is protected by two rulesets.** `protect-main` (no bypass, applies to admins too) blocks deletion and force-pushes and requires the status checks `test (ubuntu-latest)` and `test (macos-latest)`. `require-review-on-main` requires one approving review, dismisses stale reviews on push, and requires resolved review threads.
+- **Matrix ↔ ruleset coupling:** matrix values become the check names `test (<os>)`. Changing the `matrix.os` list changes the required check contexts — update the `protect-main` ruleset in the same pull request, or merges are blocked until the expected check name exists.
+- **Contributors:** add collaborators with the **write** role, not admin. `require-review-on-main` lets repository admins bypass the review requirement for pull-request merges only (the sole maintainer cannot approve their own PRs); status checks can never be bypassed because they live in the bypass-free `protect-main` ruleset.
+
 ## Layout
 
 - `src/kernel/` — Cordis-style IoC `Context` (`provide`, `inject`, `effect`, 5 dispatch modes + `waterfallAsync`) & profile resolver.
