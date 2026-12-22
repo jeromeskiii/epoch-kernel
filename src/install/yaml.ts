@@ -12,10 +12,41 @@ interface YamlLine {
 
 function unquote(value: string): string {
   const t = value.trim()
-  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+    // Double quotes honour `\"` and `\\`; single quotes do not (no `''` escape in this subset).
+    return t.slice(1, -1).replace(/\\(["\\])/g, '$1')
+  }
+  if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) {
     return t.slice(1, -1)
   }
   return t
+}
+
+/**
+ * Strip a trailing `# comment`, ignoring `#` that sits inside a quoted scalar.
+ * YAML only starts a comment at `#` that begins the line or follows whitespace, so `a#b` survives.
+ */
+function stripComment(rawLine: string): string {
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < rawLine.length; i += 1) {
+    const ch = rawLine[i]!
+    if (quote === '"' && ch === '\\') {
+      i += 1 // skip the escaped character
+      continue
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(rawLine[i - 1]!))) {
+      return rawLine.slice(0, i)
+    }
+  }
+  return rawLine
 }
 
 function parseBlock(lines: readonly YamlLine[], start: number, indent: number): { value: YamlValue; next: number } {
@@ -60,8 +91,8 @@ function parseBlock(lines: readonly YamlLine[], start: number, indent: number): 
 
 export function parseSimpleYaml(raw: string): YamlValue {
   const lines: YamlLine[] = []
-  for (const rawLine of raw.split('\n')) {
-    const withoutComment = rawLine.replace(/(^|\s+)#.*$/, '$1')
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const withoutComment = stripComment(rawLine)
     if (!withoutComment.trim()) continue
     lines.push({
       indent: withoutComment.length - withoutComment.trimStart().length,
