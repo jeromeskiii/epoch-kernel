@@ -68,7 +68,7 @@ function escapeSbpl(p: string): string {
 /**
  * Generates a strict macOS Seatbelt profile:
  * - Default allow for system reads/exec needed by Node/CLI runtimes
- * - Denies reads to sensitive user credential dirs (~/.ssh, ~/.aws, ~/.gnupg)
+ * - Denies reads to sensitive credential dirs/files (SSH, AWS, GnuPG, kube, docker, gh, gcloud, keychains, netrc, npmrc, git-credentials, pypirc)
  * - Denies ALL file writes except inside the mission worktree, its git admin dir, and temp dirs
  */
 export function buildSeatbeltProfile(opts: {
@@ -81,7 +81,7 @@ export function buildSeatbeltProfile(opts: {
   denyReadPaths?: readonly string[]
 }): string {
   const home = homedir()
-  const wt = realpathSync(opts.worktreePath)
+  const wt = existsSync(opts.worktreePath) ? realpathSync(opts.worktreePath) : opts.worktreePath
   const gitDir = existsSync(opts.gitAdminDir) ? realpathSync(opts.gitAdminDir) : opts.gitAdminDir
   const tmpDir = existsSync(opts.privateTmpDir) ? realpathSync(opts.privateTmpDir) : opts.privateTmpDir
   const writable = [
@@ -98,10 +98,15 @@ export function buildSeatbeltProfile(opts: {
     `(deny file-read* (subpath "${escapeSbpl(join(home, '.ssh'))}"))`,
     `(deny file-read* (subpath "${escapeSbpl(join(home, '.aws'))}"))`,
     `(deny file-read* (subpath "${escapeSbpl(join(home, '.gnupg'))}"))`,
+    `(deny file-read* (subpath "${escapeSbpl(join(home, '.kube'))}"))`,
+    `(deny file-read* (subpath "${escapeSbpl(join(home, '.docker'))}"))`,
     `(deny file-read* (subpath "${escapeSbpl(join(home, '.config', 'gh'))}"))`,
+    `(deny file-read* (subpath "${escapeSbpl(join(home, '.config', 'gcloud'))}"))`,
     `(deny file-read* (subpath "${escapeSbpl(join(home, 'Library', 'Keychains'))}"))`,
     `(deny file-read* (literal "${escapeSbpl(join(home, '.netrc'))}"))`,
     `(deny file-read* (literal "${escapeSbpl(join(home, '.npmrc'))}"))`,
+    `(deny file-read* (literal "${escapeSbpl(join(home, '.git-credentials'))}"))`,
+    `(deny file-read* (literal "${escapeSbpl(join(home, '.pypirc'))}"))`,
     ...(opts.denyReadPaths ?? []).map((p) => `(deny file-read* (literal "${escapeSbpl(p)}"))`),
     ...(opts.extraReadPaths ?? []).map((p) => `(allow file-read* (subpath "${escapeSbpl(p)}"))`),
     // Deny all writes everywhere, then re-allow strictly inside the mission worktree, its git admin dir, and its private tmpdir
