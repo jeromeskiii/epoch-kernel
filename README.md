@@ -1,4 +1,4 @@
-# Epoch Kernel (NT-Harness v0.2)
+# Epoch Kernel (NT-Harness v0.4)
 
 Proof-carrying, plugin-native TypeScript ESM harness built around **mutation epochs**, zero external runtime dependencies (Node 24 + `tsc`).
 

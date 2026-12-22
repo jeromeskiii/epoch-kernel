@@ -26,6 +26,10 @@ The IDs below are local to this report and identify fixes already included in ea
 | **F3** | `uninstall` removed module files but left an empty `src/modules/<name>/` directory behind. | Transaction deletes prune empty directories up to the module target dir (`removeEmptyDirsUpTo`), in both staging worktree and checkout. | `v0.3 uninstall requires a bound operation_hash approval …`. |
 | **F4** | Installer YAML subset parser rejected whole-line `#` comments (e.g. header comments in `.suit/architecture.yaml`). | Comment stripping in `src/install/yaml.ts` handles line-leading and inline comments. | `doctor` architecture check; `static: committed .suit/architecture.yaml …` test. |
 | **F5** | Static `@mode` dispatch check missed generic dispatch call sites such as `ctx.serial<T>('agent/turn-stopping')`. | Static gate regex allows optional generic arguments and still enforces one pinned mode per event. | `test/ci-static.test.ts` event `@mode` contract test. |
+| **F6** | Comment stripping in the YAML subset (F4) was quote-blind: `key: "a # b"` lost everything from the `#`, silently truncating values, and no whitespace rule was applied, so `a#b` was ambiguous. | `stripComment` tracks single/double quote state (with `\"` escape inside double quotes) and only cuts at `#` that starts a line or follows whitespace; `unquote` resolves `\"`/`\\` in double-quoted scalars and no longer collapses a lone `"`/`'`. | `test/yaml-parser.test.ts` (6 cases). |
+| **F7** | `parseSimpleYaml` split on `'\n'`, leaving `\r` on every line for CRLF manifests (Windows checkouts, editors with `autocrlf`). | Input splits on `/\r?\n/`, so CRLF parses identically to LF. | `test/yaml-parser.test.ts` CRLF pair. |
+| **F8** | Seatbelt profile denied `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, Keychains, `.netrc`, `.npmrc` but left other common credential stores readable by sandboxed agents (`~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.git-credentials`, `~/.pypirc`). `buildSeatbeltProfile` also threw on a non-existent worktree path while tolerating a missing git admin dir/tmpdir. | Denial list extended to the five paths above (docs comment updated); worktree path uses the same `existsSync` guard as the other two. | `test/seatbelt-profile.test.ts` (denial set, deny-before-allow ordering, writable set, additive `denyReadPaths`, network clause). |
+| **F9** | `package.json` claimed `0.2.0` while the code, README, SPEC and this report cover v0.3/v0.4. | Version aligned to `0.4.0`. | `npm test` (package version banner). |
 
 ## 3. How to verify
 
@@ -35,7 +39,7 @@ cd /path/to/epoch-kernel
 # Source plane
 npm run typecheck
 
-# Artifact plane + full test suite (36 tests: base 17, seam contracts 6, v0.3 7, v0.4/CI 6)
+# Artifact plane + full test suite (46 tests: base 17, seam contracts 6, v0.3 7, v0.4/CI 6, yaml subset 6, seatbelt profile 4)
 npm run build:artifacts && npm run build:check
 npm test
 
@@ -47,6 +51,7 @@ node lib/cli/main.js cache status && node lib/cli/main.js cache rebuild
 
 # Focused suites
 node --test test/v03-installer.test.ts test/v04-firewall-sandbox.test.ts test/ci-static.test.ts test/contracts/seams.test.ts
+node --test test/yaml-parser.test.ts test/seatbelt-profile.test.ts
 
 # Live operator-path check: two isolated runs, fresh nonces, 60s timeout.
 # Run from the repository root; write only temporary evidence outside the repo.
@@ -133,7 +138,7 @@ CI (`.github/workflows/ci.yml`) runs `npm run build:artifacts`, `npm run build:c
 On December 18, 2026, against `a08939f`:
 
 - `npm run build:artifacts` and `npm run build:check`: passed.
-- `npm test`: passed, **36/36 tests**; this command also rebuilt and checked artifacts.
+- `npm test`: passed, **46/46 tests** (36 at `a08939f`; F6–F9 add 10); this command also rebuilt and checked artifacts.
 - Two live headless nonce runs (A/B): both exited 0 within 60s, with exactly one final record each, `isSimulated: false`, `reason.kind: completed`, `exitCode: 0`, and exact nonce match. Each final session ID matched its ledger `session/open`; the logged `assistant/message` matched the nonce. Both ledgers had 12 events with independently recomputed contiguous hash chains. The session IDs differed and neither nonce appeared in the other run's stdout or ledger. A verifier tested with a wrong nonce, a broken chain, and a duplicate final rejected all three.
 - Earlier validation against ancestor `91cfe9a`: `npm run typecheck`, `node lib/cli/main.js doctor` (seven checks), and `node lib/cli/main.js verify --full` passed. Those checks were not repeated for this `a08939f` run.
 
