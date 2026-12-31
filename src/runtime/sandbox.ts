@@ -16,6 +16,7 @@ import {
   type SnapshotId,
 } from '../types.ts'
 import { getWorkspacePaths } from '../authority/workspace.ts'
+import { createRtkRewriter, parseRtkMode, type RtkRewriter } from './rtk.ts'
 
 export const SEATBELT_BIN = '/usr/bin/sandbox-exec'
 
@@ -201,6 +202,20 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
   private readonly metaByHandle = new Map<string, { repoRoot: string; gitAdminDir: string; privateTmpDir: string }>()
   private readonly pausedHandles = new Set<string>()
   private readonly snapshots = new Map<string, { worktreePath: string; commit: string; label: string }>()
+  private readonly rtkRewriter: RtkRewriter | null
+
+  constructor(opts: { rtk?: RtkRewriter | null } = {}) {
+    if (opts.rtk !== undefined) {
+      this.rtkRewriter = opts.rtk
+    } else {
+      this.rtkRewriter = createRtkRewriter({
+        mode: parseRtkMode(process.env['EPOCH_RTK']),
+        bin: process.env['EPOCH_RTK_BIN'] ?? 'rtk',
+        pathEnv: process.env['PATH'] ?? '/usr/bin:/bin',
+        timeoutMs: Number(process.env['EPOCH_RTK_TIMEOUT_MS'] ?? 2000) || 2000,
+      })
+    }
+  }
 
   async create(spec: {
     repoRoot: string
@@ -297,6 +312,18 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
       TMPDIR: privateTmpDir,
     }
 
+    let execArgv: readonly string[] = argv
+    if (this.rtkRewriter) {
+      const rw = await this.rtkRewriter.rewrite(argv, { cwd, env })
+      if (rw && rw.argv.length > 0) {
+        execArgv = rw.argv
+        if (handle.mode === 'seatbelt') {
+          env['XDG_DATA_HOME'] = env['XDG_DATA_HOME'] ?? privateTmpDir
+          env['RTK_TELEMETRY_DISABLED'] = env['RTK_TELEMETRY_DISABLED'] ?? '1'
+        }
+      }
+    }
+
     if (handle.mode === 'seatbelt') {
       if (!existsSync(SEATBELT_BIN)) {
         throw new SandboxError('SEATBELT_UNAVAILABLE', `Seatbelt binary missing at ${SEATBELT_BIN}`)
@@ -313,14 +340,14 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
         extraReadPaths: opts.extraReadPaths,
         denyReadPaths: repoEnvDeny,
       })
-      return runWithProcessGroupTimeout(SEATBELT_BIN, ['-p', profile, '--', ...argv], {
+      return runWithProcessGroupTimeout(SEATBELT_BIN, ['-p', profile, '--', ...execArgv], {
         cwd,
         env,
         timeoutMs: opts.timeoutMs,
       })
     }
 
-    return runWithProcessGroupTimeout(argv[0]!, argv.slice(1), {
+    return runWithProcessGroupTimeout(execArgv[0]!, execArgv.slice(1), {
       cwd,
       env,
       timeoutMs: opts.timeoutMs,
