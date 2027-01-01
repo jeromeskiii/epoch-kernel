@@ -20,6 +20,18 @@ import { createRtkRewriter, parseRtkMode, type RtkRewriter } from './rtk.ts'
 
 export const SEATBELT_BIN = '/usr/bin/sandbox-exec'
 
+// Allowlist, not a copy of the host env: the operator shell carries API keys, wallet keys and
+// agent sockets that agent-run commands must never inherit (BE-001). Callers opt in per key via opts.env.
+const INHERITED_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'SHELL', 'TZ'] as const
+
+export function inheritedChildEnv(source: Record<string, string | undefined>): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {}
+  for (const key of INHERITED_ENV_KEYS) {
+    if (source[key] !== undefined) env[key] = source[key]
+  }
+  return env
+}
+
 /**
  * Pluggable SandboxProvider resolution (v0.4): only providers actually available in this build
  * resolve; anything else fails closed (Invariant I6: never silently fall back).
@@ -306,7 +318,7 @@ export class SeatbeltWorktreeSandboxProvider implements SandboxProvider {
     const privateTmpDir = meta?.privateTmpDir ?? join(handle.worktreePath, '.tmp')
     const cwd = opts.cwd ?? handle.worktreePath
     const env: Record<string, string | undefined> = {
-      ...process.env,
+      ...inheritedChildEnv(process.env),
       ...opts.env,
       PWD: cwd,
       TMPDIR: privateTmpDir,

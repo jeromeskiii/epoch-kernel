@@ -175,6 +175,42 @@ test('v0.4 tool firewall: DENY final, GATE bound single-use approval, + ledger a
 })
 
 
+// BE-001: host secrets must not reach agent-run children. Canary is set on the host process and
+// must be absent from the child, while allowlisted keys and explicit opts.env still pass through.
+test('v0.4 sandbox child env is an allowlist, not the host env (worktree-only)', () => exerciseChildEnv('worktree-only'))
+if (process.platform === 'darwin') {
+  test('v0.4 sandbox child env is an allowlist, not the host env (seatbelt)', () => exerciseChildEnv('seatbelt'))
+}
+
+async function exerciseChildEnv(mode: 'seatbelt' | 'worktree-only') {
+  const canaryKey = 'EPOCH_BE001_CANARY'
+  const previous = process.env[canaryKey]
+  process.env[canaryKey] = 'canary-must-not-leak'
+  const repo = createTempGitRepo({ 'app.txt': 'v1\n' })
+  const provider = new SeatbeltWorktreeSandboxProvider()
+  try {
+    const handle = await provider.create({
+      repoRoot: repo,
+      missionId: asMissionId('m-env'),
+      requireOsSandbox: mode === 'seatbelt',
+      mode,
+    })
+    const probe = await provider.exec(handle, ['/bin/sh', '-c', `printf '%s|%s|%s' "\${${canaryKey}-ABSENT}" "\${PATH:+PATH}" "\${EXPLICIT-ABSENT}"`], {
+      cwd: handle.worktreePath,
+      timeoutMs: 10_000,
+      allowNetwork: false,
+      env: { EXPLICIT: 'opted-in' },
+    })
+    assert.equal(probe.exitCode, 0, probe.stderr)
+    assert.equal(probe.stdout, 'ABSENT|PATH|opted-in')
+    await provider.destroy(handle)
+  } finally {
+    if (previous === undefined) delete process.env[canaryKey]
+    else process.env[canaryKey] = previous
+    rmSync(repo, { recursive: true, force: true })
+  }
+}
+
 test('v0.4 sandbox lifecycle: fork isolation, snapshot ref, pause gate, and fail-closed provider selection', async () => {
   const repo = createTempGitRepo({ 'app.txt': 'v1\n', 'remove.txt': 'bye\n' })
   const provider = new SeatbeltWorktreeSandboxProvider()
